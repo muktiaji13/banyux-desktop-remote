@@ -2,8 +2,12 @@
 // Copyright (C) 2026 Mukutist
 
 use crate::error::RemoteError;
+use crate::fs_safe::{read_regular_file_nofollow, write_regular_file_atomic};
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
 use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug)]
 pub struct DeviceIdentity {
@@ -89,4 +93,128 @@ pub fn extract_and_verify_cert_spki_hex(cert_der: &[u8]) -> Result<String, Remot
         RemoteError::AuthenticationFailed("Invalid Ed25519 X.509 self-signature".to_string())
     })?;
     Ok(sha256_hex(x509.public_key().raw))
+}
+
+const IDENTITY_FILENAME: &str = "identity.key";
+
+pub struct IdentityStore;
+
+impl IdentityStore {
+    pub fn load_or_create_file_only(dir: &Path) -> Result<DeviceIdentity, RemoteError> {
+        std::fs::create_dir_all(dir)?;
+        if let Some((bytes, mode)) = read_regular_file_nofollow(dir, IDENTITY_FILENAME, 16_384)? {
+            if mode & 0o077 != 0 {
+                return Err(RemoteError::SafetyViolation(format!(
+                    "Refusing '{}' with insecure permissions {:04o}; expected 0600",
+                    dir.join(IDENTITY_FILENAME).display(),
+                    mode & 0o777
+                )));
+            }
+            return DeviceIdentity::from_pkcs8_der(&bytes);
+        }
+
+        let generated = DeviceIdentity::generate()?;
+        write_regular_file_atomic(dir, IDENTITY_FILENAME, generated.pkcs8_der(), 0o600, 0o700)?;
+        Ok(generated)
+    }
+
+    /// Stores/loads the PKCS#8 Ed25519 private key via Freedesktop Secret Service (`libsecret` / `secret-tool`)
+    /// when a session keyring is active, falling back safely to an `O_NOFOLLOW` `0600` key file.
+    pub fn load_or_create_prefer_keyring(
+        dir: &Path,
+        role: &str,
+    ) -> Result<DeviceIdentity, RemoteError> {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+            if let Some(hex_key) = try_keyring_lookup(role) {
+                if let Ok(der) = decode_hex_bytes(&hex_key) {
+                    if let Ok(id) = DeviceIdentity::from_pkcs8_der(&der) {
+                        return Ok(id);
+                    }
+                }
+            }
+            if read_regular_file_nofollow(dir, IDENTITY_FILENAME, 16_384)?.is_none() {
+                let generated = DeviceIdentity::generate()?;
+                let hex_key = encode_hex_bytes(generated.pkcs8_der());
+                if try_keyring_store(role, &hex_key) {
+                    return Ok(generated);
+                }
+                write_regular_file_atomic(
+                    dir,
+                    IDENTITY_FILENAME,
+                    generated.pkcs8_der(),
+                    0o600,
+                    0o700,
+                )?;
+                return Ok(generated);
+            }
+        }
+        Self::load_or_create_file_only(dir)
+    }
+}
+
+fn encode_hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, RemoteError> {
+    let clean = hex.trim();
+    if clean.len() % 2 != 0 || clean.is_empty() {
+        return Err(RemoteError::Config("Invalid hex length".to_string()));
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in 0..(clean.len() / 2) {
+        let b = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16)
+            .map_err(|_| RemoteError::Config("Invalid hex byte".to_string()))?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn try_keyring_lookup(role: &str) -> Option<String> {
+    let out = Command::new("secret-tool")
+        .args([
+            "lookup",
+            "application",
+            "org.banyux.DesktopRemote",
+            "role",
+            role,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8(out.stdout).ok()?;
+    let trimmed = txt.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn try_keyring_store(role: &str, secret_hex: &str) -> bool {
+    let Ok(mut child) = Command::new("secret-tool")
+        .args([
+            "store",
+            "--label=BANYUX Desktop Remote Identity",
+            "application",
+            "org.banyux.DesktopRemote",
+            "role",
+            role,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(secret_hex.as_bytes());
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
 }

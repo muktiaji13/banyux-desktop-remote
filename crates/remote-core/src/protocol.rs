@@ -72,6 +72,17 @@ pub enum ControlMessage {
     Pong {
         nonce: u64,
     },
+    DesktopProbe {
+        req_id: u64,
+    },
+    DesktopProbeResult {
+        req_id: u64,
+        allowed: bool,
+        message: String,
+    },
+    PermissionsUpdated {
+        permissions_bits: u32,
+    },
     Error {
         code: String,
         message: String,

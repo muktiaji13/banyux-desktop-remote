@@ -1,21 +1,173 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
-use crate::session::handle_authenticated_session;
+use crate::session::{handle_authenticated_session, SessionControlHandle};
+use remote_core::audit::SecurityAuditLog;
+use remote_core::config::{ConfigStore, TrustedDeviceRecord};
 use remote_core::error::RemoteError;
-use remote_core::fs_safe::ensure_current_process_not_root;
+use remote_core::fs_safe::{ensure_current_process_not_root, sanitize_text};
 use remote_core::identity::{extract_and_verify_cert_spki_hex, DeviceIdentity};
-use remote_core::transport::{build_mtls_server_config, TrustedPeerSet, ALPN_SESSION};
+use remote_core::pairing::{
+    decode_hex_32, PairWireRequest, PairWireResponse, PairingManager, PairingTicket,
+    PAIRING_EXPORTER_LABEL,
+};
+use remote_core::permissions::PermissionsMask;
+use remote_core::protocol::{read_frame, write_frame, Channel, RawFrame};
+use remote_core::transport::{build_mtls_server_config, TrustedPeerSet, ALPN_PAIR, ALPN_SESSION};
 use std::net::SocketAddr;
-use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio_rustls::{server::TlsStream, TlsAcceptor};
+
+#[derive(Debug, Clone)]
+pub struct PendingPairApproval {
+    pub client_device_id: String,
+    pub client_spki_sha256: String,
+    pub client_name: String,
+    pub client_os: String,
+    pub sas_6char: String,
+    pub peer_addr: SocketAddr,
+}
+
+pub type PairingApproverFn =
+    Arc<dyn Fn(&PendingPairApproval) -> Option<PermissionsMask> + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct HostStatusSnapshot {
+    pub host_device_id: String,
+    pub listen_addr: String,
+    pub paired_devices: usize,
+    pub active_sessions: usize,
+}
+
+struct SharedHostState {
+    host_device_id: String,
+    host_spki_hex: String,
+    listen_addr: SocketAddr,
+    trusted: TrustedPeerSet,
+    store: Option<ConfigStore>,
+    audit: Option<SecurityAuditLog>,
+    pairing_mgr: Mutex<PairingManager>,
+    approver: Mutex<Option<PairingApproverFn>>,
+    live_sessions: Mutex<Vec<SessionControlHandle>>,
+}
+
+#[derive(Clone)]
+pub struct HostController {
+    shared: Arc<SharedHostState>,
+}
+
+impl HostController {
+    pub fn issue_pairing_code(&self, ttl: Duration) -> PairingTicket {
+        if let Ok(mut mgr) = self.shared.pairing_mgr.lock() {
+            if let Ok(t) = mgr.issue_code(ttl) {
+                return t;
+            }
+        }
+        PairingTicket {
+            code: "ERR0-0000".to_string(),
+            ttl: Duration::ZERO,
+        }
+    }
+
+    pub fn set_pairing_approver(&self, cb: PairingApproverFn) {
+        if let Ok(mut g) = self.shared.approver.lock() {
+            *g = Some(cb);
+        }
+    }
+
+    pub fn revoke_device(&self, device_id: &str) -> Result<(), RemoteError> {
+        if let Some(store) = &self.shared.store {
+            if let Some(spki) = store.revoke_device(device_id)? {
+                self.shared.trusted.remove_trusted(&spki);
+            }
+        }
+        if let Ok(mut sessions) = self.shared.live_sessions.lock() {
+            sessions.retain(|s| {
+                if s.device_id == device_id {
+                    s.revoke_now();
+                    false
+                } else {
+                    !s.is_closed()
+                }
+            });
+        }
+        if let Some(audit) = &self.shared.audit {
+            let _ = audit.record(
+                "device_revoked",
+                "local-control",
+                Some(device_id),
+                "Device revoked and active sessions terminated",
+            );
+        }
+        Ok(())
+    }
+
+    pub fn update_permissions(
+        &self,
+        device_id: &str,
+        mask: PermissionsMask,
+    ) -> Result<(), RemoteError> {
+        if let Some(store) = &self.shared.store {
+            store.update_permissions(device_id, mask)?;
+        }
+        if let Ok(mut sessions) = self.shared.live_sessions.lock() {
+            sessions.retain(|s| !s.is_closed());
+            for s in sessions.iter() {
+                if s.device_id == device_id {
+                    s.set_permissions(mask);
+                }
+            }
+        }
+        if let Some(audit) = &self.shared.audit {
+            let _ = audit.record(
+                "permissions_updated",
+                "local-control",
+                Some(device_id),
+                &format!("bits=0x{:02x}", mask.bits()),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn list_devices(&self) -> Vec<(TrustedDeviceRecord, PermissionsMask)> {
+        self.shared
+            .store
+            .as_ref()
+            .map(ConfigStore::list_devices)
+            .unwrap_or_default()
+    }
+
+    pub fn status_snapshot(&self) -> HostStatusSnapshot {
+        let active_sessions = if let Ok(mut g) = self.shared.live_sessions.lock() {
+            g.retain(|s| !s.is_closed());
+            g.len()
+        } else {
+            0
+        };
+        let paired_devices = self
+            .shared
+            .store
+            .as_ref()
+            .map(ConfigStore::active_paired_count)
+            .unwrap_or(0);
+        HostStatusSnapshot {
+            host_device_id: self.shared.host_device_id.clone(),
+            listen_addr: self.shared.listen_addr.to_string(),
+            paired_devices,
+            active_sessions,
+        }
+    }
+}
 
 pub struct HostServer {
     listener: TcpListener,
     local_addr: SocketAddr,
-    host_device_id: String,
     acceptor: TlsAcceptor,
-    trusted: TrustedPeerSet,
+    shared: Arc<SharedHostState>,
 }
 
 impl HostServer {
@@ -37,12 +189,54 @@ impl HostServer {
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         let acceptor = TlsAcceptor::from(server_cfg);
+        let shared = Arc::new(SharedHostState {
+            host_device_id: host_identity.device_id().to_string(),
+            host_spki_hex: host_identity.spki_sha256_hex().to_string(),
+            listen_addr: local_addr,
+            trusted,
+            store: None,
+            audit: None,
+            pairing_mgr: Mutex::new(PairingManager::new()),
+            approver: Mutex::new(None),
+            live_sessions: Mutex::new(Vec::new()),
+        });
         Ok(Self {
             listener,
             local_addr,
-            host_device_id: host_identity.device_id().to_string(),
             acceptor,
+            shared,
+        })
+    }
+
+    pub async fn bind_with_store(
+        addr: SocketAddr,
+        host_identity: DeviceIdentity,
+        store: ConfigStore,
+        audit: SecurityAuditLog,
+    ) -> Result<Self, RemoteError> {
+        ensure_current_process_not_root()?;
+        let trusted = TrustedPeerSet::new();
+        store.sync_trusted_peer_set(&trusted);
+        let server_cfg = build_mtls_server_config(&host_identity, trusted.clone(), true)?;
+        let listener = TcpListener::bind(addr).await?;
+        let local_addr = listener.local_addr()?;
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let shared = Arc::new(SharedHostState {
+            host_device_id: host_identity.device_id().to_string(),
+            host_spki_hex: host_identity.spki_sha256_hex().to_string(),
+            listen_addr: local_addr,
             trusted,
+            store: Some(store),
+            audit: Some(audit),
+            pairing_mgr: Mutex::new(PairingManager::new()),
+            approver: Mutex::new(None),
+            live_sessions: Mutex::new(Vec::new()),
+        });
+        Ok(Self {
+            listener,
+            local_addr,
+            acceptor,
+            shared,
         })
     }
 
@@ -50,32 +244,297 @@ impl HostServer {
         self.local_addr
     }
 
+    pub fn controller(&self) -> HostController {
+        HostController {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     pub async fn serve(self) -> Result<(), RemoteError> {
         loop {
-            let (tcp, _peer_addr) = self.listener.accept().await?;
+            let (tcp, peer_addr) = self.listener.accept().await?;
             let _ = tcp.set_nodelay(true);
             let acceptor = self.acceptor.clone();
-            let trusted = self.trusted.clone();
-            let host_dev_id = self.host_device_id.clone();
+            let shared = Arc::clone(&self.shared);
             tokio::spawn(async move {
                 let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                    if let Some(audit) = &shared.audit {
+                        let _ = audit.record(
+                            "tls_handshake_failed",
+                            &peer_addr.to_string(),
+                            None,
+                            "TLS 1.3 handshake rejected",
+                        );
+                    }
                     return;
                 };
-                let (_, conn) = tls_stream.get_ref();
-                if conn.alpn_protocol() != Some(ALPN_SESSION) {
-                    return;
+
+                let alpn = tls_stream.get_ref().1.alpn_protocol().map(|b| b.to_vec());
+
+                match alpn.as_deref() {
+                    Some(ALPN_PAIR) => {
+                        let _ = handle_pairing_connection(tls_stream, peer_addr, &shared).await;
+                    }
+                    Some(ALPN_SESSION) => {
+                        let (_, conn) = tls_stream.get_ref();
+                        let Some(peer_cert) = conn.peer_certificates().and_then(|c| c.first())
+                        else {
+                            return;
+                        };
+                        let Ok(peer_spki) = extract_and_verify_cert_spki_hex(peer_cert.as_ref())
+                        else {
+                            return;
+                        };
+                        if !shared.trusted.is_trusted(&peer_spki) {
+                            if let Some(audit) = &shared.audit {
+                                let _ = audit.record(
+                                    "session_auth_rejected",
+                                    &peer_addr.to_string(),
+                                    None,
+                                    "Untrusted or revoked client SPKI attempted ALPN_SESSION",
+                                );
+                            }
+                            return;
+                        }
+
+                        let (client_device_id, perms) = if let Some(store) = &shared.store {
+                            let Some((rec, mask)) = store.lookup_active_by_spki(&peer_spki) else {
+                                return;
+                            };
+                            (rec.device_id, mask)
+                        } else {
+                            (format!("bdr-{}", &peer_spki[..16]), PermissionsMask::SHELL)
+                        };
+
+                        let ctrl_handle = SessionControlHandle::new(
+                            client_device_id.clone(),
+                            Arc::new(AtomicU32::new(perms.bits())),
+                            Arc::new(Notify::new()),
+                        );
+                        if let Ok(mut g) = shared.live_sessions.lock() {
+                            g.retain(|s| !s.is_closed());
+                            g.push(ctrl_handle.clone());
+                        }
+                        if let Some(audit) = &shared.audit {
+                            let _ = audit.record(
+                                "session_connected",
+                                &peer_addr.to_string(),
+                                Some(&client_device_id),
+                                "Authenticated TLS 1.3 mTLS session started",
+                            );
+                        }
+
+                        let _ = handle_authenticated_session(
+                            tls_stream,
+                            shared.host_device_id.clone(),
+                            ctrl_handle.clone(),
+                        )
+                        .await;
+                        ctrl_handle.mark_closed();
+                    }
+                    _ => {}
                 }
-                let Some(peer_cert) = conn.peer_certificates().and_then(|c| c.first()) else {
-                    return;
-                };
-                let Ok(peer_spki) = extract_and_verify_cert_spki_hex(peer_cert.as_ref()) else {
-                    return;
-                };
-                if !trusted.is_trusted(&peer_spki) {
-                    return;
-                }
-                let _ = handle_authenticated_session(tls_stream, host_dev_id, peer_spki).await;
             });
         }
     }
+}
+
+async fn handle_pairing_connection(
+    mut tls_stream: TlsStream<TcpStream>,
+    peer_addr: SocketAddr,
+    shared: &Arc<SharedHostState>,
+) -> Result<(), RemoteError> {
+    let (client_spki_hex, exporter) = {
+        let (_, conn) = tls_stream.get_ref();
+        let Some(peer_cert) = conn.peer_certificates().and_then(|c| c.first()) else {
+            return Err(RemoteError::AuthenticationFailed(
+                "Missing client certificate".to_string(),
+            ));
+        };
+        let spki = extract_and_verify_cert_spki_hex(peer_cert.as_ref())?;
+        let mut exp = [0u8; 32];
+        conn.export_keying_material(&mut exp, PAIRING_EXPORTER_LABEL, None)
+            .map_err(|e| RemoteError::Tls(format!("TLS exporter failed: {e}")))?;
+        (spki, exp)
+    };
+    let client_device_id = format!("bdr-{}", &client_spki_hex[..16]);
+
+    let Some(frame) = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut tls_stream))
+        .await
+        .map_err(|_| RemoteError::Io("Pairing request timed out".to_string()))??
+    else {
+        return Ok(());
+    };
+    if frame.channel != Channel::Control {
+        return Err(RemoteError::ProtocolViolation(
+            "Expected Control channel during pairing".to_string(),
+        ));
+    }
+    let req: PairWireRequest = serde_json::from_slice(&frame.payload)?;
+    let proof_bytes = match decode_hex_32(&req.proof_hmac_hex) {
+        Ok(b) => b,
+        Err(e) => {
+            send_pair_response(
+                &mut tls_stream,
+                &PairWireResponse::Rejected {
+                    code: "bad_proof".to_string(),
+                    message: e.to_string(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let verify_res = {
+        let mut mgr = shared
+            .pairing_mgr
+            .lock()
+            .map_err(|_| RemoteError::Io("Pairing lock poisoned".to_string()))?;
+        mgr.verify_and_consume_attempt(
+            peer_addr.ip(),
+            &exporter,
+            &shared.host_spki_hex,
+            &client_spki_hex,
+            &proof_bytes,
+        )
+    };
+
+    let sas_6char = match verify_res {
+        Ok(sas) => sas,
+        Err(RemoteError::RateLimited(msg)) => {
+            if let Some(audit) = &shared.audit {
+                let _ = audit.record(
+                    "rate_limited",
+                    &peer_addr.to_string(),
+                    Some(&client_device_id),
+                    &msg,
+                );
+            }
+            send_pair_response(
+                &mut tls_stream,
+                &PairWireResponse::Rejected {
+                    code: "rate_limited".to_string(),
+                    message: msg,
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(err) => {
+            if let Some(audit) = &shared.audit {
+                let _ = audit.record(
+                    "pairing_failed",
+                    &peer_addr.to_string(),
+                    Some(&client_device_id),
+                    &err.to_string(),
+                );
+            }
+            send_pair_response(
+                &mut tls_stream,
+                &PairWireResponse::Rejected {
+                    code: "auth_failed".to_string(),
+                    message: err.to_string(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let pending = PendingPairApproval {
+        client_device_id: client_device_id.clone(),
+        client_spki_sha256: client_spki_hex.clone(),
+        client_name: sanitize_text(&req.client_name),
+        client_os: sanitize_text(&req.client_os),
+        sas_6char,
+        peer_addr,
+    };
+
+    let approver_opt = shared.approver.lock().ok().and_then(|g| g.clone());
+    let granted_opt = approver_opt.and_then(|cb| cb(&pending));
+
+    let Some(granted_mask) = granted_opt else {
+        if let Some(audit) = &shared.audit {
+            let _ = audit.record(
+                "pairing_declined",
+                &peer_addr.to_string(),
+                Some(&client_device_id),
+                "Host owner declined pairing request",
+            );
+        }
+        send_pair_response(
+            &mut tls_stream,
+            &PairWireResponse::Rejected {
+                code: "declined".to_string(),
+                message: "Pairing declined by host owner".to_string(),
+            },
+        )
+        .await?;
+        return Ok(());
+    };
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let host_name = if let Some(store) = &shared.store {
+        store.upsert_paired_device(
+            TrustedDeviceRecord {
+                device_id: client_device_id.clone(),
+                name: pending.client_name.clone(),
+                spki_sha256: client_spki_hex.clone(),
+                paired_at_unix: now_unix,
+                revoked: false,
+                last_addresses: vec![peer_addr.ip().to_string()],
+            },
+            granted_mask,
+        )?;
+        store.host_config().device_name
+    } else {
+        "BANYUX-Host".to_string()
+    };
+
+    shared.trusted.insert_trusted(client_spki_hex);
+    if let Some(audit) = &shared.audit {
+        let _ = audit.record(
+            "pairing_approved",
+            &peer_addr.to_string(),
+            Some(&client_device_id),
+            &format!(
+                "Paired '{}' with permissions 0x{:02x}",
+                pending.client_name,
+                granted_mask.bits()
+            ),
+        );
+    }
+
+    send_pair_response(
+        &mut tls_stream,
+        &PairWireResponse::Accepted {
+            host_device_id: shared.host_device_id.clone(),
+            host_name,
+            granted_permissions_bits: granted_mask.bits(),
+        },
+    )
+    .await?;
+    let _ = Ordering::SeqCst;
+    Ok(())
+}
+
+async fn send_pair_response<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    resp: &PairWireResponse,
+) -> Result<(), RemoteError> {
+    let payload = serde_json::to_vec(resp)?;
+    write_frame(
+        writer,
+        &RawFrame {
+            channel: Channel::Control,
+            msg_type: 0x02,
+            stream_id: 0,
+            payload,
+        },
+    )
+    .await
 }

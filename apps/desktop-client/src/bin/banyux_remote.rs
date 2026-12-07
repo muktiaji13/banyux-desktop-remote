@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Mukutist
 
 use banyux_desktop_client::client_conn::RemoteClientSession;
+use remote_core::config::ConfigStore;
 use remote_core::fs_safe::ensure_current_process_not_root;
-use remote_core::identity::DeviceIdentity;
+use remote_core::identity::IdentityStore;
 use std::io::Write;
 use std::net::SocketAddr;
 use tokio::io::AsyncReadExt;
@@ -71,7 +72,8 @@ async fn main() {
                 "BANYUX Desktop Remote CLI (banyux-remote v{})\n\
                  Usage:\n  \
                    banyux-remote --version\n  \
-                   banyux-remote keygen\n  \
+                   banyux-remote identity\n  \
+                   banyux-remote pair <HOST_IP:PORT> <PAIRING_CODE> [CLIENT_NAME]\n  \
                    banyux-remote ping <HOST_IP:PORT> <HOST_SPKI_SHA256>\n  \
                    banyux-remote shell <HOST_IP:PORT> <HOST_SPKI_SHA256>",
                 env!("CARGO_PKG_VERSION")
@@ -80,16 +82,57 @@ async fn main() {
         Some("-V") | Some("--version") => {
             println!("banyux-remote {}", env!("CARGO_PKG_VERSION"));
         }
-        Some("keygen") => match DeviceIdentity::generate() {
-            Ok(id) => {
-                println!("device_id={}", id.device_id());
-                println!("spki_sha256={}", id.spki_sha256_hex());
-            }
-            Err(e) => {
-                eprintln!("Error: {e}");
+        Some("identity") | Some("keygen") => {
+            let Ok(dir) = ConfigStore::default_user_dir() else {
                 std::process::exit(1);
+            };
+            match IdentityStore::load_or_create_prefer_keyring(&dir, "client") {
+                Ok(id) => {
+                    println!("device_id={}", id.device_id());
+                    println!("spki_sha256={}", id.spki_sha256_hex());
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
             }
-        },
+        }
+        Some("pair") => {
+            let Some(addr_s) = args.get(1) else {
+                eprintln!("Error: 'pair' requires <HOST_IP:PORT> <PAIRING_CODE>");
+                std::process::exit(2);
+            };
+            let Some(code) = args.get(2) else {
+                eprintln!("Error: 'pair' requires <HOST_IP:PORT> <PAIRING_CODE>");
+                std::process::exit(2);
+            };
+            let name = args
+                .get(3)
+                .cloned()
+                .unwrap_or_else(|| "BANYUX-Client".to_string());
+            let Ok(addr) = addr_s.parse::<SocketAddr>() else {
+                eprintln!("Invalid address '{addr_s}'");
+                std::process::exit(2);
+            };
+            let Ok(dir) = ConfigStore::default_user_dir() else {
+                std::process::exit(1);
+            };
+            let Ok(client_id) = IdentityStore::load_or_create_prefer_keyring(&dir, "client") else {
+                std::process::exit(1);
+            };
+            match RemoteClientSession::pair_with_code(addr, &client_id, &name, code).await {
+                Ok(out) => {
+                    println!(
+                        "Paired with '{}' ({}) | SAS={} | host_spki={}",
+                        out.host_name, out.host_device_id, out.sas_6char, out.host_spki_sha256
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Pairing failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some(sub @ ("ping" | "shell")) => {
             let Some(addr_s) = args.get(1) else {
                 eprintln!("Error: '{sub}' requires <HOST_IP:PORT> <HOST_SPKI_SHA256>");
@@ -106,10 +149,13 @@ async fn main() {
                     std::process::exit(2);
                 }
             };
-            let client_id = match DeviceIdentity::generate() {
+            let Ok(dir) = ConfigStore::default_user_dir() else {
+                std::process::exit(1);
+            };
+            let client_id = match IdentityStore::load_or_create_prefer_keyring(&dir, "client") {
                 Ok(id) => id,
                 Err(e) => {
-                    eprintln!("Error generating client identity: {e}");
+                    eprintln!("Error loading client identity: {e}");
                     std::process::exit(1);
                 }
             };

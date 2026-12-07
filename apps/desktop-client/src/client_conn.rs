@@ -3,15 +3,20 @@
 
 use remote_core::error::RemoteError;
 use remote_core::fs_safe::ensure_current_process_not_root;
-use remote_core::identity::DeviceIdentity;
-use remote_core::protocol::{
-    pty_msg, read_frame, spawn_priority_writer, Channel, ControlMessage, PriorityWriterHandle,
-    PtyOpenRequest, PtyOpenedResponse, RawFrame,
+use remote_core::identity::{extract_and_verify_cert_spki_hex, DeviceIdentity};
+use remote_core::pairing::{
+    compute_pairing_hmac, derive_sas_6char, encode_hex_32, PairWireRequest, PairWireResponse,
+    PAIRING_EXPORTER_LABEL,
 };
-use remote_core::transport::{build_pinned_client_config, ALPN_SESSION};
+use remote_core::permissions::PermissionsMask;
+use remote_core::protocol::{
+    pty_msg, read_frame, spawn_priority_writer, write_frame, Channel, ControlMessage,
+    PriorityWriterHandle, PtyOpenRequest, PtyOpenedResponse, RawFrame,
+};
+use remote_core::transport::{build_pinned_client_config, ALPN_PAIR, ALPN_SESSION};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -22,6 +27,16 @@ use tokio_rustls::TlsConnector;
 
 type ShellRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
 type PongWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
+type ProbeWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<(), RemoteError>>>>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairOutcome {
+    pub host_device_id: String,
+    pub host_name: String,
+    pub host_spki_sha256: String,
+    pub sas_6char: String,
+    pub granted_permissions: PermissionsMask,
+}
 
 pub struct RemoteShellHandle {
     stream_id: u16,
@@ -99,16 +114,103 @@ impl Drop for RemoteShellHandle {
 }
 
 pub struct RemoteClientSession {
+    host_device_id: String,
+    permissions_bits: Arc<AtomicU32>,
     writer: PriorityWriterHandle,
     writer_task: JoinHandle<Result<(), RemoteError>>,
     reader_task: JoinHandle<()>,
     pong_waiters: PongWaiterMap,
+    probe_waiters: ProbeWaiterMap,
     shell_routes: ShellRouteMap,
     next_stream_id: AtomicU16,
     next_nonce: AtomicU64,
 }
 
 impl RemoteClientSession {
+    pub async fn pair_with_code(
+        addr: SocketAddr,
+        client_identity: &DeviceIdentity,
+        client_name: &str,
+        pairing_code: &str,
+    ) -> Result<PairOutcome, RemoteError> {
+        ensure_current_process_not_root()?;
+        let client_cfg = build_pinned_client_config(client_identity, None, ALPN_PAIR)?;
+        let connector = TlsConnector::from(client_cfg);
+        let tcp = TcpStream::connect(addr).await?;
+        let _ = tcp.set_nodelay(true);
+        let server_name = ServerName::try_from("banyux.remote.local")
+            .map_err(|e| RemoteError::Tls(format!("Invalid SNI name: {e}")))?;
+        let mut tls_stream = connector.connect(server_name, tcp).await?;
+
+        let (host_spki_hex, exporter) = {
+            let (_, conn) = tls_stream.get_ref();
+            let Some(host_cert) = conn.peer_certificates().and_then(|c| c.first()) else {
+                return Err(RemoteError::AuthenticationFailed(
+                    "Missing host X.509 certificate".to_string(),
+                ));
+            };
+            let spki = extract_and_verify_cert_spki_hex(host_cert.as_ref())?;
+            let mut exp = [0u8; 32];
+            conn.export_keying_material(&mut exp, PAIRING_EXPORTER_LABEL, None)
+                .map_err(|e| RemoteError::Tls(format!("TLS exporter failed: {e}")))?;
+            (spki, exp)
+        };
+
+        let sas_6char = derive_sas_6char(&exporter);
+        let proof = compute_pairing_hmac(
+            pairing_code,
+            &exporter,
+            &host_spki_hex,
+            client_identity.spki_sha256_hex(),
+        );
+        let req = PairWireRequest {
+            client_name: client_name.to_string(),
+            client_os: std::env::consts::OS.to_string(),
+            proof_hmac_hex: encode_hex_32(&proof),
+        };
+        let req_payload = serde_json::to_vec(&req)?;
+        write_frame(
+            &mut tls_stream,
+            &RawFrame {
+                channel: Channel::Control,
+                msg_type: 0x01,
+                stream_id: 0,
+                payload: req_payload,
+            },
+        )
+        .await?;
+
+        let resp_frame = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut tls_stream))
+            .await
+            .map_err(|_| RemoteError::Io("Timed out waiting for pairing approval".to_string()))?
+            .map_err(|e| RemoteError::AuthenticationFailed(format!("Pairing read failed: {e}")))?
+            .ok_or_else(|| {
+                RemoteError::AuthenticationFailed("Host closed pairing stream".to_string())
+            })?;
+
+        let resp: PairWireResponse = serde_json::from_slice(&resp_frame.payload)?;
+        match resp {
+            PairWireResponse::Accepted {
+                host_device_id,
+                host_name,
+                granted_permissions_bits,
+            } => Ok(PairOutcome {
+                host_device_id,
+                host_name,
+                host_spki_sha256: host_spki_hex,
+                sas_6char,
+                granted_permissions: PermissionsMask::from_bits_truncate(granted_permissions_bits),
+            }),
+            PairWireResponse::Rejected { code, message } => {
+                if code == "rate_limited" {
+                    Err(RemoteError::RateLimited(message))
+                } else {
+                    Err(RemoteError::AuthenticationFailed(message))
+                }
+            }
+        }
+    }
+
     pub async fn connect_pinned(
         addr: SocketAddr,
         client_identity: &DeviceIdentity,
@@ -128,7 +230,6 @@ impl RemoteClientSession {
         let tls_stream = connector.connect(server_name, tcp).await?;
 
         let (mut rd, wr) = tokio::io::split(tls_stream);
-        // Confirm mutual TLS 1.3 client certificate acceptance via server's post-handshake SessionReady frame
         let ready_frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut rd))
             .await
             .map_err(|_| {
@@ -145,48 +246,83 @@ impl RemoteClientSession {
                 "Expected Control::SessionReady as initial frame".to_string(),
             ));
         }
-        match serde_json::from_slice::<ControlMessage>(&ready_frame.payload)? {
-            ControlMessage::SessionReady {
-                protocol_version: 1,
-                ..
-            } => {}
-            ControlMessage::SessionReady {
-                protocol_version: other,
-                ..
-            } => {
-                return Err(RemoteError::ProtocolViolation(format!(
-                    "Unsupported protocol version {other}"
-                )));
-            }
-            ControlMessage::Error { message, .. } => {
-                return Err(RemoteError::AuthenticationFailed(message));
-            }
-            _ => {
-                return Err(RemoteError::ProtocolViolation(
-                    "Unexpected initial control message".to_string(),
-                ));
-            }
-        }
+
+        let (host_device_id, init_perms_bits) =
+            match serde_json::from_slice::<ControlMessage>(&ready_frame.payload)? {
+                ControlMessage::SessionReady {
+                    protocol_version: 1,
+                    host_device_id,
+                    permissions_bits,
+                } => (host_device_id, permissions_bits),
+                ControlMessage::SessionReady {
+                    protocol_version: other,
+                    ..
+                } => {
+                    return Err(RemoteError::ProtocolViolation(format!(
+                        "Unsupported protocol version {other}"
+                    )));
+                }
+                ControlMessage::Error { message, .. } => {
+                    return Err(RemoteError::AuthenticationFailed(message));
+                }
+                _ => {
+                    return Err(RemoteError::ProtocolViolation(
+                        "Unexpected initial control message".to_string(),
+                    ));
+                }
+            };
 
         let (writer, writer_task) = spawn_priority_writer(wr);
-
+        let permissions_bits = Arc::new(AtomicU32::new(init_perms_bits));
         let pong_waiters: PongWaiterMap = Arc::new(Mutex::new(HashMap::new()));
+        let probe_waiters: ProbeWaiterMap = Arc::new(Mutex::new(HashMap::new()));
         let shell_routes: ShellRouteMap = Arc::new(Mutex::new(HashMap::new()));
 
+        let perms_rd = Arc::clone(&permissions_bits);
         let pong_map_rd = Arc::clone(&pong_waiters);
+        let probe_map_rd = Arc::clone(&probe_waiters);
         let shell_map_rd = Arc::clone(&shell_routes);
         let reader_task = tokio::spawn(async move {
             while let Ok(Some(frame)) = read_frame(&mut rd).await {
                 match frame.channel {
                     Channel::Control => {
-                        if let Ok(ControlMessage::Pong { nonce }) =
-                            serde_json::from_slice::<ControlMessage>(&frame.payload)
-                        {
-                            if let Ok(mut g) = pong_map_rd.lock() {
-                                if let Some(tx) = g.remove(&nonce) {
-                                    let _ = tx.send(());
+                        let Ok(msg) = serde_json::from_slice::<ControlMessage>(&frame.payload)
+                        else {
+                            continue;
+                        };
+                        match msg {
+                            ControlMessage::Pong { nonce } => {
+                                if let Ok(mut g) = pong_map_rd.lock() {
+                                    if let Some(tx) = g.remove(&nonce) {
+                                        let _ = tx.send(());
+                                    }
                                 }
                             }
+                            ControlMessage::DesktopProbeResult {
+                                req_id,
+                                allowed,
+                                message,
+                            } => {
+                                if let Ok(mut g) = probe_map_rd.lock() {
+                                    if let Some(tx) = g.remove(&req_id) {
+                                        let res = if allowed {
+                                            Ok(())
+                                        } else {
+                                            Err(RemoteError::PermissionDenied(message))
+                                        };
+                                        let _ = tx.send(res);
+                                    }
+                                }
+                            }
+                            ControlMessage::PermissionsUpdated {
+                                permissions_bits: new_bits,
+                            } => {
+                                perms_rd.store(new_bits, Ordering::SeqCst);
+                            }
+                            ControlMessage::Revoked { .. } => {
+                                break;
+                            }
+                            _ => {}
                         }
                     }
                     Channel::ShellPty => {
@@ -201,17 +337,46 @@ impl RemoteClientSession {
                     _ => {}
                 }
             }
+            // Connection closed or revoked: clear all routes so open_shell/next_output immediately wake with None!
+            if let Ok(mut g) = shell_map_rd.lock() {
+                g.clear();
+            }
         });
 
         Ok(Self {
+            host_device_id,
+            permissions_bits,
             writer,
             writer_task,
             reader_task,
             pong_waiters,
+            probe_waiters,
             shell_routes,
             next_stream_id: AtomicU16::new(1),
             next_nonce: AtomicU64::new(1),
         })
+    }
+
+    pub fn host_device_id(&self) -> &str {
+        &self.host_device_id
+    }
+
+    pub fn granted_permissions(&self) -> PermissionsMask {
+        PermissionsMask::from_bits_truncate(self.permissions_bits.load(Ordering::SeqCst))
+    }
+
+    pub async fn request_desktop_stream_probe(&self) -> Result<(), RemoteError> {
+        let req_id = self.next_nonce.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut g) = self.probe_waiters.lock() {
+            g.insert(req_id, tx);
+        }
+        let frame = RawFrame::control_json(&ControlMessage::DesktopProbe { req_id })?;
+        self.writer.send_p0(frame).await?;
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| RemoteError::Io("Desktop probe timed out".to_string()))?
+            .map_err(|_| RemoteError::Io("Connection closed during desktop probe".to_string()))?
     }
 
     pub async fn ping_rtt(&self) -> Result<Duration, RemoteError> {
@@ -236,6 +401,11 @@ impl RemoteClientSession {
         rows: u16,
         term: &str,
     ) -> Result<RemoteShellHandle, RemoteError> {
+        if !self.granted_permissions().contains(PermissionsMask::SHELL) {
+            return Err(RemoteError::PermissionDenied(
+                "Remote Shell permission is not granted".to_string(),
+            ));
+        }
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel();
         if let Ok(mut g) = self.shell_routes.lock() {
