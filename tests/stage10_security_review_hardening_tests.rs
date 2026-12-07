@@ -38,6 +38,7 @@ fn outbound_known_hosts_never_grant_inbound_host_trust_and_role_keys_do_not_coll
             paired_at_unix: 1_796_644_000,
             last_endpoint: "100.84.1.2:49420".to_string(),
             granted_permissions_bits: PermissionsMask::SHELL.bits(),
+            endpoints: vec!["100.84.1.2:49420".to_string()],
         })
         .expect("save known host");
 

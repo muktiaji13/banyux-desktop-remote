@@ -179,7 +179,7 @@ pub fn read_regular_file_nofollow(
             sanitize_text(filename)
         )));
     }
-    Ok(Some((buf, st.st_mode & 0o7777)))
+    Ok(Some((buf, (st.st_mode as u32) & 0o7777)))
 }
 
 pub fn write_regular_file_atomic(

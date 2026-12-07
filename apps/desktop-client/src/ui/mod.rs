@@ -362,6 +362,7 @@ impl RemoteAppWindow {
                                 paired_at_unix: now,
                                 last_endpoint: ep.clone(),
                                 granted_permissions_bits: out.granted_permissions.bits(),
+                                endpoints: vec![ep.clone()],
                             });
                         }
                     }

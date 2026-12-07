@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mukutist
 
 pub mod audit;
+pub mod backup;
 pub mod config;
 pub mod error;
 pub mod fs_safe;

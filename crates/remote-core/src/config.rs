@@ -307,6 +307,25 @@ pub struct KnownHostRecord {
     pub paired_at_unix: u64,
     pub last_endpoint: String,
     pub granted_permissions_bits: u32,
+    #[serde(default)]
+    pub endpoints: Vec<String>,
+}
+
+impl KnownHostRecord {
+    pub fn effective_endpoints(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for ep in &self.endpoints {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty() && !out.iter().any(|e| e == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        let last = self.last_endpoint.trim();
+        if !last.is_empty() && !out.iter().any(|e| e == last) {
+            out.push(last.to_string());
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
