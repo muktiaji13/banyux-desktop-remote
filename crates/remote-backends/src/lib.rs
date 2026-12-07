@@ -7,3 +7,4 @@ pub mod probe;
 pub mod pty;
 pub mod wayland_portal;
 pub mod x11_capture;
+pub mod x11_input;

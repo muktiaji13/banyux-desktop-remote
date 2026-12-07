@@ -8,13 +8,15 @@ use remote_backends::capture::{
 use remote_backends::codec::{create_encoder, CodecKind, FrameEncoder};
 use remote_backends::probe::{probe_desktop_session, LockState};
 use remote_backends::pty::PtySession;
+use remote_backends::x11_input::{evaluate_input_lock_gate, X11InputInjector};
 use remote_core::config::HostConfig;
 use remote_core::error::RemoteError;
 use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::{
-    pty_msg, read_frame, spawn_priority_writer, video_msg, Channel, ControlMessage,
-    DesktopStreamErrorWire, DesktopStreamStartWire, DesktopStreamStartedWire, PriorityWriterHandle,
-    PtyOpenRequest, PtyOpenedResponse, RawFrame,
+    clipboard_msg, input_msg, pty_msg, read_frame, spawn_priority_writer, video_msg, Channel,
+    ClipboardPayload, ControlMessage, DesktopStreamErrorWire, DesktopStreamStartWire,
+    DesktopStreamStartedWire, InputErrorWire, InputEvent, PriorityWriterHandle, PtyOpenRequest,
+    PtyOpenedResponse, RawFrame, MAX_CLIPBOARD_UTF8_BYTES,
 };
 use remote_core::transfer::{
     xfer_msg, ActiveUploadSink, DownloadMetaWire, DownloadReqWire, TransferErrorWire,
@@ -153,6 +155,8 @@ where
     let mut ptys: HashMap<u16, ActivePtyEntry> = HashMap::new();
     let mut uploads: HashMap<u16, ActiveUploadSink> = HashMap::new();
     let mut desktop_streams: HashMap<u16, ActiveDesktopStreamEntry> = HashMap::new();
+    let mut input_injector: Option<X11InputInjector> = None;
+    let mut last_clipboard_text = String::new();
     let mut sandbox_lazy: Option<TransferSandbox> = None;
 
     loop {
@@ -187,6 +191,10 @@ where
                     }
                     if !cur_perms.contains(PermissionsMask::DESKTOP_VIEW) {
                         desktop_streams.clear();
+                    }
+                    if !cur_perms.contains(PermissionsMask::DESKTOP_INPUT) {
+                        // Drop injector immediately so any depressed keys/buttons auto-release!
+                        input_injector = None;
                     }
                     let _ = writer
                         .send_p0(RawFrame::control_json(&ControlMessage::PermissionsUpdated {
@@ -272,24 +280,196 @@ where
                         )
                         .await?;
                     }
-                    _ => {
-                        let err_frame = RawFrame::control_json(&ControlMessage::Error {
-                            code: "unsupported_channel".to_string(),
-                            message: "Channel not enabled in this session".to_string(),
-                        })?;
-                        let _ = writer.send_p0(err_frame).await;
+                    Channel::DesktopInput => {
+                        handle_desktop_input_frame(
+                            frame,
+                            &control,
+                            &host_cfg,
+                            &writer,
+                            &mut input_injector,
+                        )
+                        .await?;
+                    }
+                    Channel::Clipboard => {
+                        handle_clipboard_frame(
+                            frame,
+                            &control,
+                            &writer,
+                            &mut last_clipboard_text,
+                        )
+                        .await?;
                     }
                 }
             }
         }
     }
 
+    drop(input_injector);
     desktop_streams.clear();
     uploads.clear();
     ptys.clear();
     drop(writer);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(100), writer_task).await;
     Ok(())
+}
+
+async fn send_input_error(
+    writer: &PriorityWriterHandle,
+    stream_id: u16,
+    err: &RemoteError,
+) -> Result<(), RemoteError> {
+    let kind = match err {
+        RemoteError::PermissionDenied(_) => "permission_denied",
+        RemoteError::UnsupportedBackend(_) => "unsupported_backend",
+        RemoteError::SessionLocked(_) => "session_locked",
+        _ => "error",
+    };
+    let payload = serde_json::to_vec(&InputErrorWire {
+        kind: kind.to_string(),
+        message: err.to_string(),
+    })?;
+    writer
+        .send_p0(RawFrame {
+            channel: Channel::DesktopInput,
+            msg_type: input_msg::ERROR,
+            stream_id,
+            payload,
+        })
+        .await
+}
+
+async fn handle_desktop_input_frame(
+    frame: RawFrame,
+    control: &SessionControlHandle,
+    host_cfg: &HostConfig,
+    writer: &PriorityWriterHandle,
+    input_injector: &mut Option<X11InputInjector>,
+) -> Result<(), RemoteError> {
+    let sid = frame.stream_id;
+    let want_reply = frame.msg_type == input_msg::EVENT_SYNC;
+    if frame.msg_type != input_msg::EVENT_FIRE && !want_reply {
+        return Ok(());
+    }
+
+    if !control
+        .permissions()
+        .contains(PermissionsMask::DESKTOP_INPUT)
+    {
+        *input_injector = None;
+        if want_reply {
+            return send_input_error(
+                writer,
+                sid,
+                &RemoteError::PermissionDenied(
+                    "Remote Desktop Input permission is not granted".to_string(),
+                ),
+            )
+            .await;
+        }
+        return Ok(());
+    }
+
+    let caps = probe_desktop_session();
+    if let Err(lock_err) =
+        evaluate_input_lock_gate(caps.lock_state, host_cfg.allow_desktop_when_locked)
+    {
+        *input_injector = None;
+        if want_reply {
+            return send_input_error(writer, sid, &lock_err).await;
+        }
+        return Ok(());
+    }
+
+    if input_injector.is_none() {
+        match X11InputInjector::open_default() {
+            Ok(inj) => *input_injector = Some(inj),
+            Err(err) => {
+                if want_reply {
+                    return send_input_error(writer, sid, &err).await;
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let ev: InputEvent = serde_json::from_slice(&frame.payload)?;
+    if let Some(inj) = input_injector.as_mut() {
+        if let Err(err) = inj.inject(&ev) {
+            if want_reply {
+                return send_input_error(writer, sid, &err).await;
+            }
+            return Ok(());
+        }
+    }
+
+    if want_reply {
+        writer
+            .send_p0(RawFrame {
+                channel: Channel::DesktopInput,
+                msg_type: input_msg::ACK,
+                stream_id: sid,
+                payload: Vec::new(),
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+async fn handle_clipboard_frame(
+    frame: RawFrame,
+    control: &SessionControlHandle,
+    writer: &PriorityWriterHandle,
+    last_clipboard_text: &mut String,
+) -> Result<(), RemoteError> {
+    let sid = frame.stream_id;
+    if frame.msg_type != clipboard_msg::PUSH {
+        return Ok(());
+    }
+
+    if !control.permissions().contains(PermissionsMask::CLIPBOARD) {
+        let payload = serde_json::to_vec(&InputErrorWire {
+            kind: "permission_denied".to_string(),
+            message: "Opt-in Clipboard permission is not granted".to_string(),
+        })?;
+        return writer
+            .send_p0(RawFrame {
+                channel: Channel::Clipboard,
+                msg_type: clipboard_msg::ERROR,
+                stream_id: sid,
+                payload,
+            })
+            .await;
+    }
+
+    let clip: ClipboardPayload = serde_json::from_slice(&frame.payload)?;
+    if clip.text.len() > MAX_CLIPBOARD_UTF8_BYTES {
+        let payload = serde_json::to_vec(&InputErrorWire {
+            kind: "protocol_violation".to_string(),
+            message: format!(
+                "Clipboard UTF-8 payload ({}) exceeds {} byte cap",
+                clip.text.len(),
+                MAX_CLIPBOARD_UTF8_BYTES
+            ),
+        })?;
+        return writer
+            .send_p0(RawFrame {
+                channel: Channel::Clipboard,
+                msg_type: clipboard_msg::ERROR,
+                stream_id: sid,
+                payload,
+            })
+            .await;
+    }
+
+    last_clipboard_text.clone_from(&clip.text);
+    writer
+        .send_p0(RawFrame {
+            channel: Channel::Clipboard,
+            msg_type: clipboard_msg::ACK,
+            stream_id: sid,
+            payload: Vec::new(),
+        })
+        .await
 }
 
 async fn send_video_error(

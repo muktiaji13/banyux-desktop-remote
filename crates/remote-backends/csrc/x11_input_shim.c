@@ -1,0 +1,176 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 Mukutist */
+
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <X11/Xlib.h>
+#include <X11/extensions/XTest.h>
+#include <X11/extensions/dpms.h>
+
+typedef struct {
+    Display *dpy;
+    int screen;
+    int width;
+    int height;
+} BdrX11InputCtx;
+
+static int bdr_x11_in_ignore_err(Display *dpy, XErrorEvent *ev) {
+    (void)dpy;
+    (void)ev;
+    return 0;
+}
+
+void *bdr_x11_in_open(const char *display_name, int *out_w, int *out_h) {
+    XSetErrorHandler(bdr_x11_in_ignore_err);
+    Display *dpy = XOpenDisplay(display_name);
+    if (!dpy) {
+        return NULL;
+    }
+
+    int ev_base = 0, err_base = 0, maj = 0, min = 0;
+    if (!XTestQueryExtension(dpy, &ev_base, &err_base, &maj, &min)) {
+        XCloseDisplay(dpy);
+        return NULL;
+    }
+
+    int dpms_ev = 0, dpms_err = 0;
+    if (DPMSQueryExtension(dpy, &dpms_ev, &dpms_err)) {
+        DPMSForceLevel(dpy, DPMSModeOn);
+    }
+    XResetScreenSaver(dpy);
+
+    int screen = DefaultScreen(dpy);
+    int w = DisplayWidth(dpy, screen);
+    int h = DisplayHeight(dpy, screen);
+    if (w <= 0 || h <= 0) {
+        XCloseDisplay(dpy);
+        return NULL;
+    }
+
+    BdrX11InputCtx *ctx = (BdrX11InputCtx *)calloc(1, sizeof(BdrX11InputCtx));
+    if (!ctx) {
+        XCloseDisplay(dpy);
+        return NULL;
+    }
+    ctx->dpy = dpy;
+    ctx->screen = screen;
+    ctx->width = w;
+    ctx->height = h;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    XSync(dpy, False);
+    return ctx;
+}
+
+int bdr_x11_in_move_norm(void *handle, int x_norm, int y_norm) {
+    if (!handle) return -1;
+    BdrX11InputCtx *ctx = (BdrX11InputCtx *)handle;
+    if (x_norm < 0) x_norm = 0;
+    if (x_norm > 65535) x_norm = 65535;
+    if (y_norm < 0) y_norm = 0;
+    if (y_norm > 65535) y_norm = 65535;
+
+    int max_x = ctx->width > 1 ? (ctx->width - 1) : 0;
+    int max_y = ctx->height > 1 ? (ctx->height - 1) : 0;
+    int px = (int)(((int64_t)x_norm * max_x + 32767) / 65535);
+    int py = (int)(((int64_t)y_norm * max_y + 32767) / 65535);
+
+    if (!XTestFakeMotionEvent(ctx->dpy, ctx->screen, px, py, CurrentTime)) {
+        return -2;
+    }
+    XSync(ctx->dpy, False);
+    return 0;
+}
+
+int bdr_x11_in_button(void *handle, unsigned int button, int pressed) {
+    if (!handle || button < 1 || button > 9) return -1;
+    BdrX11InputCtx *ctx = (BdrX11InputCtx *)handle;
+    if (!XTestFakeButtonEvent(ctx->dpy, button, pressed ? True : False, CurrentTime)) {
+        return -2;
+    }
+    XSync(ctx->dpy, False);
+    return 0;
+}
+
+int bdr_x11_in_keysym(
+    void *handle,
+    unsigned long keysym,
+    int pressed,
+    unsigned int *out_keycode
+) {
+    if (!handle) return -1;
+    BdrX11InputCtx *ctx = (BdrX11InputCtx *)handle;
+    KeyCode kc = XKeysymToKeycode(ctx->dpy, (KeySym)keysym);
+    if (kc == 0) {
+        return -2;
+    }
+    if (out_keycode) {
+        *out_keycode = (unsigned int)kc;
+    }
+    if (!XTestFakeKeyEvent(ctx->dpy, (unsigned int)kc, pressed ? True : False, CurrentTime)) {
+        return -3;
+    }
+    XSync(ctx->dpy, False);
+    return 0;
+}
+
+int bdr_x11_in_keycode(void *handle, unsigned int keycode, int pressed) {
+    if (!handle || keycode == 0) return -1;
+    BdrX11InputCtx *ctx = (BdrX11InputCtx *)handle;
+    if (!XTestFakeKeyEvent(ctx->dpy, keycode, pressed ? True : False, CurrentTime)) {
+        return -2;
+    }
+    XSync(ctx->dpy, False);
+    return 0;
+}
+
+void bdr_x11_in_close(void *handle) {
+    if (!handle) return;
+    BdrX11InputCtx *ctx = (BdrX11InputCtx *)handle;
+    if (ctx->dpy) {
+        XSync(ctx->dpy, False);
+        XCloseDisplay(ctx->dpy);
+        ctx->dpy = NULL;
+    }
+    free(ctx);
+}
+
+int bdr_x11_query_input_state(
+    unsigned long keysym,
+    int *out_x,
+    int *out_y,
+    unsigned int *out_mask,
+    int *out_key_down
+) {
+    Display *dpy = XOpenDisplay(NULL);
+    if (!dpy) return -1;
+
+    Window root_ret = None, child_ret = None;
+    int rx = 0, ry = 0, wx = 0, wy = 0;
+    unsigned int mask = 0;
+    if (!XQueryPointer(dpy, DefaultRootWindow(dpy), &root_ret, &child_ret, &rx, &ry, &wx, &wy, &mask)) {
+        XCloseDisplay(dpy);
+        return -2;
+    }
+
+    int key_down = 0;
+    KeyCode kc = XKeysymToKeycode(dpy, (KeySym)keysym);
+    if (kc != 0) {
+        char keymap[32];
+        memset(keymap, 0, sizeof(keymap));
+        XQueryKeymap(dpy, keymap);
+        unsigned int byte_idx = ((unsigned int)kc) >> 3;
+        unsigned int bit_idx = ((unsigned int)kc) & 7u;
+        if (byte_idx < 32 && (keymap[byte_idx] & (1 << bit_idx)) != 0) {
+            key_down = 1;
+        }
+    }
+
+    if (out_x) *out_x = rx;
+    if (out_y) *out_y = ry;
+    if (out_mask) *out_mask = mask;
+    if (out_key_down) *out_key_down = key_down;
+    XCloseDisplay(dpy);
+    return 0;
+}

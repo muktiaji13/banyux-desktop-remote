@@ -14,9 +14,10 @@ use remote_core::pairing::{
 };
 use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::{
-    pty_msg, read_frame, spawn_priority_writer, video_msg, write_frame, Channel, ControlMessage,
-    DesktopStreamErrorWire, DesktopStreamStartWire, DesktopStreamStartedWire, PriorityWriterHandle,
-    PtyOpenRequest, PtyOpenedResponse, RawFrame,
+    clipboard_msg, input_msg, pty_msg, read_frame, spawn_priority_writer, video_msg, write_frame,
+    Channel, ClipboardPayload, ControlMessage, DesktopStreamErrorWire, DesktopStreamStartWire,
+    DesktopStreamStartedWire, InputErrorWire, InputEvent, PriorityWriterHandle, PtyOpenRequest,
+    PtyOpenedResponse, RawFrame, MAX_CLIPBOARD_UTF8_BYTES,
 };
 use remote_core::transfer::{
     compute_bytes_sha256_hex, xfer_msg, DownloadMetaWire, DownloadReqWire, OverwritePolicy,
@@ -37,6 +38,7 @@ use tokio_rustls::TlsConnector;
 type ShellRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
 type XferRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
 type VideoRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
+type InputReplyMap = Arc<Mutex<HashMap<u16, oneshot::Sender<RawFrame>>>>;
 type PongWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
 type ProbeWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<(), RemoteError>>>>>;
 
@@ -198,6 +200,7 @@ pub struct RemoteClientSession {
     shell_routes: ShellRouteMap,
     xfer_routes: XferRouteMap,
     video_routes: VideoRouteMap,
+    input_replies: InputReplyMap,
     next_stream_id: AtomicU16,
     next_nonce: AtomicU64,
 }
@@ -355,6 +358,7 @@ impl RemoteClientSession {
         let shell_routes: ShellRouteMap = Arc::new(Mutex::new(HashMap::new()));
         let xfer_routes: XferRouteMap = Arc::new(Mutex::new(HashMap::new()));
         let video_routes: VideoRouteMap = Arc::new(Mutex::new(HashMap::new()));
+        let input_replies: InputReplyMap = Arc::new(Mutex::new(HashMap::new()));
 
         let perms_rd = Arc::clone(&permissions_bits);
         let pong_map_rd = Arc::clone(&pong_waiters);
@@ -362,6 +366,7 @@ impl RemoteClientSession {
         let shell_map_rd = Arc::clone(&shell_routes);
         let xfer_map_rd = Arc::clone(&xfer_routes);
         let video_map_rd = Arc::clone(&video_routes);
+        let input_map_rd = Arc::clone(&input_replies);
         let reader_task = tokio::spawn(async move {
             while let Ok(Some(frame)) = read_frame(&mut rd).await {
                 match frame.channel {
@@ -439,7 +444,13 @@ impl RemoteClientSession {
                             let _ = tx.send(frame);
                         }
                     }
-                    _ => {}
+                    Channel::DesktopInput | Channel::Clipboard => {
+                        if let Ok(mut g) = input_map_rd.lock() {
+                            if let Some(tx) = g.remove(&frame.stream_id) {
+                                let _ = tx.send(frame);
+                            }
+                        }
+                    }
                 }
             }
             if let Ok(mut g) = shell_map_rd.lock() {
@@ -449,6 +460,9 @@ impl RemoteClientSession {
                 g.clear();
             }
             if let Ok(mut g) = video_map_rd.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = input_map_rd.lock() {
                 g.clear();
             }
         });
@@ -464,6 +478,7 @@ impl RemoteClientSession {
             shell_routes,
             xfer_routes,
             video_routes,
+            input_replies,
             next_stream_id: AtomicU16::new(1),
             next_nonce: AtomicU64::new(1),
         })
@@ -565,6 +580,117 @@ impl RemoteClientSession {
             .map_err(|_| RemoteError::Io("Ping timed out".to_string()))?
             .map_err(|_| RemoteError::Io("Connection closed during ping".to_string()))?;
         Ok(t0.elapsed())
+    }
+
+    pub async fn send_input_event(&self, event: &InputEvent) -> Result<(), RemoteError> {
+        if !self
+            .granted_permissions()
+            .contains(PermissionsMask::DESKTOP_INPUT)
+        {
+            return Err(RemoteError::PermissionDenied(
+                "Remote Desktop Input permission is not granted".to_string(),
+            ));
+        }
+        let payload = serde_json::to_vec(event)?;
+        self.writer
+            .send_p0(RawFrame {
+                channel: Channel::DesktopInput,
+                msg_type: input_msg::EVENT_FIRE,
+                stream_id: 0,
+                payload,
+            })
+            .await
+    }
+
+    pub async fn send_input_event_sync(&self, event: &InputEvent) -> Result<(), RemoteError> {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut g) = self.input_replies.lock() {
+            g.insert(sid, tx);
+        }
+        let payload = serde_json::to_vec(event)?;
+        if let Err(e) = self
+            .writer
+            .send_p0(RawFrame {
+                channel: Channel::DesktopInput,
+                msg_type: input_msg::EVENT_SYNC,
+                stream_id: sid,
+                payload,
+            })
+            .await
+        {
+            if let Ok(mut g) = self.input_replies.lock() {
+                g.remove(&sid);
+            }
+            return Err(e);
+        }
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| {
+                if let Ok(mut g) = self.input_replies.lock() {
+                    g.remove(&sid);
+                }
+                RemoteError::Io("Timed out waiting for remote input ACK".to_string())
+            })?
+            .map_err(|_| RemoteError::Io("Connection closed waiting for input ACK".to_string()))?;
+
+        if reply.msg_type == input_msg::ACK {
+            Ok(())
+        } else {
+            Err(parse_input_or_clipboard_error(&reply.payload))
+        }
+    }
+
+    pub async fn send_clipboard_text(&self, text: &str) -> Result<(), RemoteError> {
+        if text.len() > MAX_CLIPBOARD_UTF8_BYTES {
+            return Err(RemoteError::ProtocolViolation(format!(
+                "Clipboard text ({}) exceeds {} byte cap",
+                text.len(),
+                MAX_CLIPBOARD_UTF8_BYTES
+            )));
+        }
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut g) = self.input_replies.lock() {
+            g.insert(sid, tx);
+        }
+        let payload = serde_json::to_vec(&ClipboardPayload {
+            text: text.to_string(),
+        })?;
+        if let Err(e) = self
+            .writer
+            .send_p0(RawFrame {
+                channel: Channel::Clipboard,
+                msg_type: clipboard_msg::PUSH,
+                stream_id: sid,
+                payload,
+            })
+            .await
+        {
+            if let Ok(mut g) = self.input_replies.lock() {
+                g.remove(&sid);
+            }
+            return Err(e);
+        }
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| {
+                if let Ok(mut g) = self.input_replies.lock() {
+                    g.remove(&sid);
+                }
+                RemoteError::Io("Timed out waiting for clipboard ACK".to_string())
+            })?
+            .map_err(|_| {
+                RemoteError::Io("Connection closed waiting for clipboard ACK".to_string())
+            })?;
+
+        if reply.msg_type == clipboard_msg::ACK {
+            Ok(())
+        } else {
+            Err(parse_input_or_clipboard_error(&reply.payload))
+        }
     }
 
     pub async fn open_desktop_stream(
@@ -891,6 +1017,19 @@ impl RemoteClientSession {
         drop(self.writer);
         let _ = tokio::time::timeout(Duration::from_millis(200), self.writer_task).await;
         self.reader_task.abort();
+    }
+}
+
+fn parse_input_or_clipboard_error(payload: &[u8]) -> RemoteError {
+    let Ok(wire) = serde_json::from_slice::<InputErrorWire>(payload) else {
+        return RemoteError::Io("Remote input/clipboard operation failed".to_string());
+    };
+    match wire.kind.as_str() {
+        "permission_denied" => RemoteError::PermissionDenied(wire.message),
+        "unsupported_backend" => RemoteError::UnsupportedBackend(wire.message),
+        "session_locked" => RemoteError::SessionLocked(wire.message),
+        "protocol_violation" => RemoteError::ProtocolViolation(wire.message),
+        _ => RemoteError::Io(wire.message),
     }
 }
 

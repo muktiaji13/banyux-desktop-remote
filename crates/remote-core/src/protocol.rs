@@ -110,6 +110,54 @@ pub mod video_msg {
     pub const ERROR: u8 = 0x05;
 }
 
+pub mod input_msg {
+    pub const EVENT_FIRE: u8 = 0x01;
+    pub const EVENT_SYNC: u8 = 0x02;
+    pub const ACK: u8 = 0x03;
+    pub const ERROR: u8 = 0x04;
+}
+
+pub mod clipboard_msg {
+    pub const PUSH: u8 = 0x01;
+    pub const ACK: u8 = 0x02;
+    pub const ERROR: u8 = 0x03;
+}
+
+pub const MAX_CLIPBOARD_UTF8_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum InputEvent {
+    Move {
+        x_norm: u16,
+        y_norm: u16,
+        monitor: u8,
+    },
+    Button {
+        button: u8,
+        pressed: bool,
+    },
+    Scroll {
+        dx: i16,
+        dy: i16,
+    },
+    Key {
+        keysym: u32,
+        pressed: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InputErrorWire {
+    pub kind: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipboardPayload {
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DesktopStreamStartWire {
     pub codec_id: u8,
