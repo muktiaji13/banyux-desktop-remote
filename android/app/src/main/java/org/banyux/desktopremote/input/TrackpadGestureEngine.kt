@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mukutist
+
+package org.banyux.desktopremote.input
+
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+enum class TouchMode {
+    VIRTUAL_TRACKPAD,
+    DIRECT_TOUCH
+}
+
+sealed class RemoteInputCommand {
+    abstract fun toProtocolJson(): String
+
+    data class Move(val xNorm: Int, val yNorm: Int, val monitor: Int = 0) : RemoteInputCommand() {
+        override fun toProtocolJson(): String =
+            """{"op":"move","x_norm":$xNorm,"y_norm":$yNorm,"monitor":$monitor}"""
+    }
+
+    data class Button(val button: Int, val pressed: Boolean) : RemoteInputCommand() {
+        override fun toProtocolJson(): String =
+            """{"op":"button","button":$button,"pressed":$pressed}"""
+    }
+
+    data class Scroll(val dx: Int, val dy: Int) : RemoteInputCommand() {
+        override fun toProtocolJson(): String =
+            """{"op":"scroll","dx":$dx,"dy":$dy}"""
+    }
+
+    data class Key(val keysym: Long, val pressed: Boolean) : RemoteInputCommand() {
+        override fun toProtocolJson(): String =
+            """{"op":"key","keysym":$keysym,"pressed":$pressed}"""
+    }
+}
+
+class TrackpadGestureEngine(
+    private val tapSlopPx: Float = 12f,
+    var sensitivity: Float = 1.4f
+) {
+    var mode: TouchMode = TouchMode.VIRTUAL_TRACKPAD
+
+    private var remoteWidth: Int = 1920
+    private var remoteHeight: Int = 1080
+    private var viewWidth: Int = 1080
+    private var viewHeight: Int = 1920
+
+    private var cursorX: Float = 960f
+    private var cursorY: Float = 540f
+
+    private var downX: Float = 0f
+    private var downY: Float = 0f
+    private var lastX: Float = 0f
+    private var lastY: Float = 0f
+    private var downTimeMs: Long = 0L
+    private var movedBeyondSlop: Boolean = false
+    private var twoFingerActive: Boolean = false
+    private var twoFingerScrolled: Boolean = false
+    private var scrollAccumY: Float = 0f
+    private var draggingLeftButton: Boolean = false
+    private var lastTapUpTimeMs: Long = -1000L
+
+    fun setRemoteDimensions(width: Int, height: Int) {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        if (w != remoteWidth || h != remoteHeight) {
+            remoteWidth = w
+            remoteHeight = h
+            cursorX = cursorX.coerceIn(0f, (w - 1).toFloat())
+            cursorY = cursorY.coerceIn(0f, (h - 1).toFloat())
+        }
+    }
+
+    fun setViewport(width: Int, height: Int) {
+        viewWidth = width.coerceAtLeast(1)
+        viewHeight = height.coerceAtLeast(1)
+    }
+
+    fun cursorPosition(): Pair<Float, Float> = cursorX to cursorY
+
+    fun cursorNormalized(): Pair<Int, Int> {
+        val xn = ((cursorX / (remoteWidth - 1).coerceAtLeast(1).toFloat()) * 65535f)
+            .roundToInt()
+            .coerceIn(0, 65535)
+        val yn = ((cursorY / (remoteHeight - 1).coerceAtLeast(1).toFloat()) * 65535f)
+            .roundToInt()
+            .coerceIn(0, 65535)
+        return xn to yn
+    }
+
+    fun onPrimaryDown(x: Float, y: Float, timeMs: Long): List<RemoteInputCommand> {
+        downX = x
+        downY = y
+        lastX = x
+        lastY = y
+        downTimeMs = timeMs
+        movedBeyondSlop = false
+        twoFingerActive = false
+        twoFingerScrolled = false
+        scrollAccumY = 0f
+
+        if (mode == TouchMode.DIRECT_TOUCH) {
+            val (rx, ry) = mapViewportToRemote(x, y)
+            cursorX = rx
+            cursorY = ry
+            val (xn, yn) = cursorNormalized()
+            draggingLeftButton = true
+            return listOf(
+                RemoteInputCommand.Move(xn, yn),
+                RemoteInputCommand.Button(1, true)
+            )
+        }
+
+        // Virtual Trackpad double-tap-and-hold initiates left-button drag
+        if (timeMs - lastTapUpTimeMs in 0..260L) {
+            draggingLeftButton = true
+            return listOf(RemoteInputCommand.Button(1, true))
+        }
+        draggingLeftButton = false
+        return emptyList()
+    }
+
+    fun onSecondaryDown(x: Float, y: Float, timeMs: Long): List<RemoteInputCommand> {
+        val _unused = x + y + timeMs
+        if (mode == TouchMode.VIRTUAL_TRACKPAD) {
+            twoFingerActive = true
+            twoFingerScrolled = false
+            scrollAccumY = 0f
+        }
+        return emptyList()
+    }
+
+    fun onMove(
+        x: Float,
+        y: Float,
+        timeMs: Long,
+        pointerCount: Int = 1
+    ): List<RemoteInputCommand> {
+        val _unused = timeMs
+        if (mode == TouchMode.DIRECT_TOUCH) {
+            val (rx, ry) = mapViewportToRemote(x, y)
+            cursorX = rx
+            cursorY = ry
+            val (xn, yn) = cursorNormalized()
+            return listOf(RemoteInputCommand.Move(xn, yn))
+        }
+
+        if (pointerCount >= 2 || twoFingerActive) {
+            twoFingerActive = true
+            val dy = y - lastY
+            lastX = x
+            lastY = y
+            if (abs(y - downY) > tapSlopPx || twoFingerScrolled) {
+                twoFingerScrolled = true
+                scrollAccumY += dy
+                val stepPx = 28f
+                val steps = (scrollAccumY / stepPx).toInt()
+                if (steps != 0) {
+                    scrollAccumY -= steps * stepPx
+                    return listOf(RemoteInputCommand.Scroll(dx = 0, dy = steps.coerceIn(-12, 12)))
+                }
+            }
+            return emptyList()
+        }
+
+        val distFromDown = hypot(x - downX, y - downY)
+        if (!movedBeyondSlop && distFromDown <= tapSlopPx) {
+            // Absorb high-DPI finger jitter during stationary taps!
+            return emptyList()
+        }
+        if (!movedBeyondSlop) {
+            movedBeyondSlop = true
+            lastX = x
+            lastY = y
+        }
+
+        val dx = x - lastX
+        val dy = y - lastY
+        lastX = x
+        lastY = y
+        if (dx == 0f && dy == 0f) return emptyList()
+
+        // Gentle pointer acceleration for comfortable one-thumb desktop traversal
+        val speed = hypot(dx, dy)
+        val accel = (1.0f + (speed / 36f).coerceAtMost(1.35f)) * sensitivity
+        cursorX = (cursorX + dx * accel).coerceIn(0f, (remoteWidth - 1).toFloat())
+        cursorY = (cursorY + dy * accel).coerceIn(0f, (remoteHeight - 1).toFloat())
+
+        val (xn, yn) = cursorNormalized()
+        return listOf(RemoteInputCommand.Move(xn, yn))
+    }
+
+    fun onSecondaryUp(x: Float, y: Float, timeMs: Long): List<RemoteInputCommand> {
+        val _unused = x + y + timeMs
+        return emptyList()
+    }
+
+    fun onPrimaryUp(x: Float, y: Float, timeMs: Long): List<RemoteInputCommand> {
+        if (mode == TouchMode.DIRECT_TOUCH) {
+            val (rx, ry) = mapViewportToRemote(x, y)
+            cursorX = rx
+            cursorY = ry
+            val (xn, yn) = cursorNormalized()
+            val cmds = mutableListOf<RemoteInputCommand>(RemoteInputCommand.Move(xn, yn))
+            if (draggingLeftButton) {
+                draggingLeftButton = false
+                cmds.add(RemoteInputCommand.Button(1, false))
+            }
+            return cmds
+        }
+
+        if (draggingLeftButton) {
+            draggingLeftButton = false
+            return listOf(RemoteInputCommand.Button(1, false))
+        }
+
+        val elapsed = timeMs - downTimeMs
+        if (twoFingerActive) {
+            val wasTap = !twoFingerScrolled && elapsed <= 300L
+            twoFingerActive = false
+            twoFingerScrolled = false
+            return if (wasTap) {
+                listOf(
+                    RemoteInputCommand.Button(3, true),
+                    RemoteInputCommand.Button(3, false)
+                )
+            } else {
+                emptyList()
+            }
+        }
+
+        if (!movedBeyondSlop && elapsed <= 220L) {
+            lastTapUpTimeMs = timeMs
+            return listOf(
+                RemoteInputCommand.Button(1, true),
+                RemoteInputCommand.Button(1, false)
+            )
+        }
+        return emptyList()
+    }
+
+    fun mapViewportToRemote(vx: Float, vy: Float): Pair<Float, Float> {
+        val vw = viewWidth.toFloat()
+        val vh = viewHeight.toFloat()
+        val rw = remoteWidth.toFloat()
+        val rh = remoteHeight.toFloat()
+
+        val scale = minOf(vw / rw, vh / rh)
+        val drawnW = rw * scale
+        val drawnH = rh * scale
+        val offsetX = (vw - drawnW) * 0.5f
+        val offsetY = (vh - drawnH) * 0.5f
+
+        val rx = ((vx - offsetX) / scale).coerceIn(0f, (remoteWidth - 1).toFloat())
+        val ry = ((vy - offsetY) / scale).coerceIn(0f, (remoteHeight - 1).toFloat())
+        return rx to ry
+    }
+}
