@@ -69,6 +69,12 @@ tokio.workspace = true
 default = []
 gtk-ui = ["dep:gtk4", "banyux-desktop-client/gtk-ui"]
 
+[[test]]
+name = "stage7_gtk_client_tests"
+path = "tests/stage7_gtk_client_tests.rs"
+harness = false
+required-features = ["gtk-ui"]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -1,0 +1,314 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* BANYUX Desktop Remote — Stitch Dark Slate & Sky-Cyan Stylesheet */
+
+window.bdr-root {
+    background-color: #0B1220;
+    color: #F8FAFC;
+    font-family: "Inter", "Cantarell", "Noto Sans", sans-serif;
+}
+
+window.bdr-root.light-theme {
+    background-color: #F8FAFC;
+    color: #0F172A;
+}
+
+.bdr-topbar {
+    background-color: #0F172A;
+    border-bottom: 1px solid #1E293B;
+    padding: 10px 18px;
+}
+
+window.bdr-root.light-theme .bdr-topbar {
+    background-color: #FFFFFF;
+    border-bottom: 1px solid #E2E8F0;
+}
+
+.bdr-brand-title {
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+    color: #F8FAFC;
+}
+
+window.bdr-root.light-theme .bdr-brand-title {
+    color: #0F172A;
+}
+
+.bdr-brand-sub {
+    font-size: 11px;
+    font-weight: 600;
+    color: #38BDF8;
+}
+
+window.bdr-root.light-theme .bdr-brand-sub {
+    color: #0284C7;
+}
+
+.bdr-nav-pill {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 6px 13px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #94A3B8;
+}
+
+.bdr-nav-pill:hover {
+    background-color: #1E293B;
+    color: #F8FAFC;
+}
+
+.bdr-nav-pill.active-tab {
+    background-color: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #38BDF8;
+}
+
+window.bdr-root.light-theme .bdr-nav-pill {
+    color: #475569;
+}
+
+window.bdr-root.light-theme .bdr-nav-pill:hover {
+    background-color: #F1F5F9;
+    color: #0F172A;
+}
+
+window.bdr-root.light-theme .bdr-nav-pill.active-tab {
+    background-color: rgba(2, 132, 199, 0.12);
+    border-color: rgba(2, 132, 199, 0.40);
+    color: #0284C7;
+}
+
+.bdr-status-pill {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #38BDF8;
+}
+
+window.bdr-root.light-theme .bdr-status-pill {
+    background-color: #F1F5F9;
+    border-color: #CBD5E1;
+    color: #0284C7;
+}
+
+.bdr-page {
+    padding: 18px 22px;
+}
+
+.bdr-card {
+    background-color: #0F172A;
+    border: 1px solid #1E293B;
+    border-radius: 12px;
+    padding: 14px 16px;
+}
+
+window.bdr-root.light-theme .bdr-card {
+    background-color: #FFFFFF;
+    border-color: #E2E8F0;
+}
+
+.bdr-section-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #F8FAFC;
+}
+
+window.bdr-root.light-theme .bdr-section-title {
+    color: #0F172A;
+}
+
+.bdr-muted {
+    font-size: 12px;
+    color: #94A3B8;
+}
+
+window.bdr-root.light-theme .bdr-muted {
+    color: #64748B;
+}
+
+entry.bdr-entry {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 8px;
+    padding: 6px 11px;
+    color: #F8FAFC;
+    min-height: 32px;
+}
+
+entry.bdr-entry:focus-within {
+    border-color: #38BDF8;
+}
+
+window.bdr-root.light-theme entry.bdr-entry {
+    background-color: #F8FAFC;
+    border-color: #CBD5E1;
+    color: #0F172A;
+}
+
+button.bdr-btn-primary {
+    background-image: none;
+    background-color: #2563EB;
+    border: 1px solid #3B82F6;
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #FFFFFF;
+}
+
+button.bdr-btn-primary:hover {
+    background-color: #1D4ED8;
+}
+
+button.bdr-btn-ghost {
+    background-image: none;
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #E2E8F0;
+}
+
+button.bdr-btn-ghost:hover {
+    background-color: #1E293B;
+    border-color: #38BDF8;
+}
+
+window.bdr-root.light-theme button.bdr-btn-ghost {
+    background-color: #F1F5F9;
+    border-color: #CBD5E1;
+    color: #0F172A;
+}
+
+button.bdr-btn-danger {
+    background-image: none;
+    background-color: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    border-radius: 8px;
+    padding: 5px 11px;
+    font-size: 12px;
+    font-weight: 700;
+    color: #FCA5A5;
+}
+
+window.bdr-root.light-theme button.bdr-btn-danger {
+    color: #DC2626;
+}
+
+/* GTK4 ListBox uses CSS node `list`, NOT `listbox` */
+list.bdr-device-list {
+    background: transparent;
+    border: none;
+    padding: 0;
+}
+
+list.bdr-device-list > row.bdr-device-row {
+    background-color: #111827;
+    border: 1px solid #1E293B;
+    border-radius: 10px;
+    margin: 0 0 8px 0;
+    padding: 10px 14px;
+}
+
+list.bdr-device-list > row.bdr-device-row:hover {
+    border-color: rgba(56, 189, 248, 0.50);
+}
+
+window.bdr-root.light-theme list.bdr-device-list > row.bdr-device-row {
+    background-color: #F8FAFC;
+    border-color: #CBD5E1;
+}
+
+.bdr-icon-badge {
+    background-color: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 10px;
+    min-width: 40px;
+    min-height: 40px;
+    color: #38BDF8;
+}
+
+window.bdr-root.light-theme .bdr-icon-badge {
+    background-color: rgba(2, 132, 199, 0.12);
+    border-color: rgba(2, 132, 199, 0.30);
+    color: #0284C7;
+}
+
+.bdr-row-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #F8FAFC;
+}
+
+window.bdr-root.light-theme .bdr-row-title {
+    color: #0F172A;
+}
+
+.bdr-row-sub {
+    font-size: 11.5px;
+    color: #94A3B8;
+}
+
+window.bdr-root.light-theme .bdr-row-sub {
+    color: #475569;
+}
+
+.bdr-perm-chip {
+    background-color: rgba(37, 99, 235, 0.18);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #7DD3FC;
+}
+
+window.bdr-root.light-theme .bdr-perm-chip {
+    background-color: rgba(2, 132, 199, 0.10);
+    border-color: rgba(2, 132, 199, 0.30);
+    color: #0369A1;
+}
+
+.bdr-dot-online {
+    color: #22C55E;
+    font-weight: 700;
+    font-size: 11px;
+}
+
+.bdr-dot-offline {
+    color: #64748B;
+    font-weight: 600;
+    font-size: 11px;
+}
+
+.bdr-terminal-frame {
+    background-color: #0B1220;
+    border: 1px solid #1E293B;
+    border-radius: 10px;
+    padding: 6px;
+}
+
+.bdr-viewport-frame {
+    background-color: #060A13;
+    border: 1px solid #1E293B;
+    border-radius: 10px;
+}
+
+.bdr-code-pill {
+    background-color: #111827;
+    border: 1px solid #38BDF8;
+    border-radius: 8px;
+    padding: 5px 12px;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 1.2px;
+    color: #38BDF8;
+}

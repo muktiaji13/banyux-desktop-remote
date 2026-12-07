@@ -10,7 +10,13 @@ authors.workspace = true
 name = "banyux-remote"
 path = "src/bin/banyux_remote.rs"
 
+[[bin]]
+name = "banyux-remote-gtk"
+path = "src/bin/banyux_remote_gtk.rs"
+required-features = ["gtk-ui"]
+
 [dependencies]
+banyux-remote-host.workspace = true
 gtk4 = { workspace = true, optional = true }
 libc.workspace = true
 remote-backends.workspace = true
@@ -21,6 +27,7 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 
 [build-dependencies]
+cc.workspace = true
 pkg-config.workspace = true
 
 [features]
