@@ -293,6 +293,8 @@ fn map_gdk_button_to_x11(gdk_btn: u32) -> u8 {
     match gdk_btn {
         2 => 2,
         3 => 3,
+        8 => 8,
+        9 => 9,
         _ => 1,
     }
 }

@@ -9,7 +9,7 @@ pub mod transfer_view;
 
 pub use devices_view::DeviceRowModel;
 
-use crate::client_conn::RemoteClientSession;
+use crate::client_conn::{PairOutcome, RemoteClientSession};
 use banyux_remote_host::ipc::{send_ipc_command, IpcCommand, IpcResponse};
 use desktop_view::DesktopView;
 use devices_view::DevicesView;
@@ -17,8 +17,10 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use remote_backends::codec::DecodedRgbaFrame;
-use remote_core::config::{ConfigStore, TrustedDeviceRecord};
+use remote_core::config::{ConfigStore, KnownHostRecord, KnownHostsStore};
+use remote_core::fs_safe::write_regular_file_atomic;
 use remote_core::identity::IdentityStore;
+use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::InputEvent;
 use settings_view::SettingsView;
 use shell_view::ShellView;
@@ -221,33 +223,24 @@ impl RemoteAppWindow {
         let Ok(cfg_dir) = ConfigStore::default_user_dir() else {
             return;
         };
-        let Ok(store) = ConfigStore::open(cfg_dir) else {
+        let Ok(known) = KnownHostsStore::open(cfg_dir) else {
             return;
         };
         let mut rows = Vec::new();
-        for (rec, mask) in store.list_devices() {
-            if rec.revoked {
-                continue;
-            }
-            let ep = rec
-                .last_addresses
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "LAN / VPN Overlay".to_string());
+        for rec in known.list_known_hosts() {
+            let ep = rec.last_endpoint.clone();
             self.spki_by_endpoint
                 .borrow_mut()
                 .insert(ep.clone(), rec.spki_sha256.clone());
             rows.push(DeviceRowModel {
-                device_id: rec.device_id,
-                name: rec.name,
+                device_id: rec.host_device_id,
+                name: rec.host_name,
                 endpoint: ep,
-                permissions: mask,
+                permissions: PermissionsMask::from_bits_truncate(rec.granted_permissions_bits),
                 online: true,
             });
         }
-        if !rows.is_empty() {
-            self.devices_view.set_rows(&rows);
-        }
+        self.devices_view.set_rows(&rows);
     }
 
     fn wire_navigation(&self, theme_btn: &gtk4::Button) {
@@ -342,9 +335,64 @@ impl RemoteAppWindow {
             });
         }
 
-        // 2. Pair Remote Host
+        // 2. Pair Remote Host (with mutual server proof + explicit user SAS confirmation before pinning!)
+        let pending_sas_pin: Rc<RefCell<Option<(String, PairOutcome)>>> =
+            Rc::new(RefCell::new(None));
         {
+            let pending_confirm = Rc::clone(&pending_sas_pin);
+            let win_confirm = self.clone();
+            self.devices_view
+                .confirm_sas_btn
+                .connect_clicked(move |btn| {
+                    let Some((ep, out)) = pending_confirm.borrow_mut().take() else {
+                        btn.set_visible(false);
+                        return;
+                    };
+                    btn.set_visible(false);
+                    if let Ok(cfg_dir) = ConfigStore::default_user_dir() {
+                        if let Ok(known) = KnownHostsStore::open(cfg_dir) {
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            let _ = known.upsert_known_host(KnownHostRecord {
+                                host_device_id: out.host_device_id.clone(),
+                                host_name: out.host_name.clone(),
+                                spki_sha256: out.host_spki_sha256.clone(),
+                                paired_at_unix: now,
+                                last_endpoint: ep.clone(),
+                                granted_permissions_bits: out.granted_permissions.bits(),
+                            });
+                        }
+                    }
+                    win_confirm
+                        .spki_by_endpoint
+                        .borrow_mut()
+                        .insert(ep.clone(), out.host_spki_sha256.clone());
+                    win_confirm.shell_view.endpoint_entry.set_text(&ep);
+                    win_confirm
+                        .shell_view
+                        .spki_entry
+                        .set_text(&out.host_spki_sha256);
+                    win_confirm.desktop_view.endpoint_entry.set_text(&ep);
+                    win_confirm
+                        .desktop_view
+                        .spki_entry
+                        .set_text(&out.host_spki_sha256);
+                    win_confirm.transfer_view.endpoint_entry.set_text(&ep);
+                    win_confirm
+                        .transfer_view
+                        .spki_entry
+                        .set_text(&out.host_spki_sha256);
+                    win_confirm.devices_view.feedback_label.set_text(&format!(
+                        "Pinned '{}' (SAS {} verified)",
+                        out.host_name, out.sas_6char
+                    ));
+                    win_confirm.load_persisted_devices();
+                });
+
             let win_c = self.clone();
+            let pending_pair = Rc::clone(&pending_sas_pin);
             self.devices_view.pair_btn.connect_clicked(move |_| {
                 let addr_str = win_c.devices_view.addr_entry.text().trim().to_string();
                 let code_str = win_c.devices_view.code_entry.text().trim().to_string();
@@ -384,24 +432,6 @@ impl RemoteAppWindow {
                         )
                         .await
                         .map_err(|e| e.to_string())?;
-
-                        if let Ok(store) = ConfigStore::open(cfg_dir) {
-                            let now = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs();
-                            let _ = store.upsert_paired_device(
-                                TrustedDeviceRecord {
-                                    device_id: out.host_device_id.clone(),
-                                    name: out.host_name.clone(),
-                                    spki_sha256: out.host_spki_sha256.clone(),
-                                    paired_at_unix: now,
-                                    revoked: false,
-                                    last_addresses: vec![addr.to_string()],
-                                },
-                                out.granted_permissions,
-                            );
-                        }
                         Ok::<_, String>((addr.to_string(), out))
                     }
                     .await;
@@ -409,26 +439,20 @@ impl RemoteAppWindow {
                 });
 
                 let wc = win_c.clone();
+                let p_slot = Rc::clone(&pending_pair);
                 glib::MainContext::default().spawn_local(async move {
                     if let Some(res) = rx.recv().await {
                         match res {
                             Ok((ep, out)) => {
                                 wc.devices_view.feedback_label.set_text(&format!(
-                                    "Paired '{}' (SAS {})",
-                                    out.host_name, out.sas_6char
+                                    "Verify SAS '{}' matches host '{}', then click Confirm SAS",
+                                    out.sas_6char, out.host_name
                                 ));
-                                wc.spki_by_endpoint
-                                    .borrow_mut()
-                                    .insert(ep.clone(), out.host_spki_sha256.clone());
-                                wc.shell_view.endpoint_entry.set_text(&ep);
-                                wc.shell_view.spki_entry.set_text(&out.host_spki_sha256);
-                                wc.desktop_view.endpoint_entry.set_text(&ep);
-                                wc.desktop_view.spki_entry.set_text(&out.host_spki_sha256);
-                                wc.transfer_view.endpoint_entry.set_text(&ep);
-                                wc.transfer_view.spki_entry.set_text(&out.host_spki_sha256);
-                                wc.load_persisted_devices();
+                                *p_slot.borrow_mut() = Some((ep, out));
+                                wc.devices_view.confirm_sas_btn.set_visible(true);
                             }
                             Err(err) => {
+                                wc.devices_view.confirm_sas_btn.set_visible(false);
                                 wc.devices_view
                                     .feedback_label
                                     .set_text(&format!("Pairing failed: {err}"));
@@ -821,7 +845,17 @@ impl RemoteAppWindow {
                         let bytes = sess.download_bytes(&rel).await.map_err(|e| e.to_string());
                         sess.close().await;
                         let data = bytes?;
-                        fs::write(&dst, &data).map_err(|e| e.to_string())?;
+                        let dst_path = Path::new(&dst);
+                        let parent = dst_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        let fname = dst_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .ok_or_else(|| "Invalid local destination filename".to_string())?;
+                        write_regular_file_atomic(parent, fname, &data, 0o600, 0o700)
+                            .map_err(|e| e.to_string())?;
                         Ok(data.len())
                     }
                     .await;
@@ -852,7 +886,7 @@ impl RemoteAppWindow {
             });
         }
 
-        // 5b. Live Device Revocation (Local ConfigStore + Local Host IPC)
+        // 5b. Live Device Removal / Revocation (Outbound KnownHostsStore + optional Local Host IPC)
         {
             let win_rev = self.clone();
             self.devices_view.connect_revoke(move |dev_id| {
@@ -863,8 +897,8 @@ impl RemoteAppWindow {
                 let did = dev_id.clone();
                 rt_rev.spawn(async move {
                     if let Ok(cfg_dir) = ConfigStore::default_user_dir() {
-                        if let Ok(store) = ConfigStore::open(cfg_dir) {
-                            let _ = store.revoke_device(&did);
+                        if let Ok(known) = KnownHostsStore::open(cfg_dir) {
+                            let _ = known.remove_known_host(&did);
                         }
                     }
                     let _ = send_ipc_command(

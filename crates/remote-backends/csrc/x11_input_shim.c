@@ -15,14 +15,10 @@ typedef struct {
     int height;
 } BdrX11InputCtx;
 
-static int bdr_x11_in_ignore_err(Display *dpy, XErrorEvent *ev) {
-    (void)dpy;
-    (void)ev;
-    return 0;
-}
+extern void bdr_x11_ensure_threads_init(void);
 
 void *bdr_x11_in_open(const char *display_name, int *out_w, int *out_h) {
-    XSetErrorHandler(bdr_x11_in_ignore_err);
+    bdr_x11_ensure_threads_init();
     Display *dpy = XOpenDisplay(display_name);
     if (!dpy) {
         return NULL;

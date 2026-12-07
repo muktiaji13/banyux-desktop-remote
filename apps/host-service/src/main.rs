@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
-use banyux_remote_host::ipc::HostIpcServer;
+use banyux_remote_host::ipc::{send_ipc_command, HostIpcServer, IpcCommand, IpcResponse};
 use banyux_remote_host::server::HostServer;
 use remote_core::audit::SecurityAuditLog;
 use remote_core::config::ConfigStore;
@@ -128,6 +128,27 @@ async fn main() {
                 eprintln!("Usage: banyux-remote-host revoke <DEVICE_ID>");
                 std::process::exit(2);
             };
+            let sock = default_ipc_socket_path();
+            if let Ok(resp) = send_ipc_command(
+                &sock,
+                &IpcCommand::RevokeDevice {
+                    device_id: dev_id.clone(),
+                },
+            )
+            .await
+            {
+                match resp {
+                    IpcResponse::Ok => {
+                        println!("Revoked device '{dev_id}' via live host daemon.");
+                        return;
+                    }
+                    IpcResponse::Error { message } => {
+                        eprintln!("Daemon revoke error: {message}");
+                        std::process::exit(1);
+                    }
+                    _ => {}
+                }
+            }
             let Ok(dir) = ConfigStore::default_user_dir() else {
                 std::process::exit(1);
             };

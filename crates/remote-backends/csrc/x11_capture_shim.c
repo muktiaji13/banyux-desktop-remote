@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Copyright (C) 2026 Mukutist */
 
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/Xdamage.h>
 #include <X11/extensions/Xfixes.h>
+#include <X11/extensions/dpms.h>
 
 typedef struct {
     Display *dpy;
@@ -31,12 +33,24 @@ static int ignore_x11_err(Display *d, XErrorEvent *ev) {
     return 0;
 }
 
-void *bdr_x11_cap_open(const char *display_name, int *out_w, int *out_h) {
+static pthread_once_t g_bdr_x11_once = PTHREAD_ONCE_INIT;
+
+void bdr_x11_ensure_threads_init(void) {
+    XInitThreads();
     XSetErrorHandler(ignore_x11_err);
+}
+
+void *bdr_x11_cap_open(const char *display_name, int *out_w, int *out_h) {
+    pthread_once(&g_bdr_x11_once, bdr_x11_ensure_threads_init);
     Display *dpy = XOpenDisplay(display_name);
     if (!dpy) {
         return NULL;
     }
+    int dpms_ev = 0, dpms_err = 0;
+    if (DPMSQueryExtension(dpy, &dpms_ev, &dpms_err)) {
+        DPMSForceLevel(dpy, DPMSModeOn);
+    }
+    XResetScreenSaver(dpy);
 
     int dmg_ev = 0, dmg_err = 0;
     if (!XShmQueryExtension(dpy) || !XDamageQueryExtension(dpy, &dmg_ev, &dmg_err)) {

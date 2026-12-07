@@ -150,9 +150,10 @@ impl X11InputInjector {
                     let btn: c_uint = if dy < 0 { 4 } else { 5 };
                     let steps = dy.unsigned_abs().min(8);
                     for _ in 0..steps {
-                        unsafe {
-                            let _ = bdr_x11_in_button(self.handle, btn, 1);
-                            let _ = bdr_x11_in_button(self.handle, btn, 0);
+                        let rc1 = unsafe { bdr_x11_in_button(self.handle, btn, 1) };
+                        let rc2 = unsafe { bdr_x11_in_button(self.handle, btn, 0) };
+                        if rc1 != 0 || rc2 != 0 {
+                            return Err(RemoteError::Io("XTest scroll event failed".to_string()));
                         }
                     }
                 }
@@ -160,9 +161,12 @@ impl X11InputInjector {
                     let btn: c_uint = if dx < 0 { 6 } else { 7 };
                     let steps = dx.unsigned_abs().min(8);
                     for _ in 0..steps {
-                        unsafe {
-                            let _ = bdr_x11_in_button(self.handle, btn, 1);
-                            let _ = bdr_x11_in_button(self.handle, btn, 0);
+                        let rc1 = unsafe { bdr_x11_in_button(self.handle, btn, 1) };
+                        let rc2 = unsafe { bdr_x11_in_button(self.handle, btn, 0) };
+                        if rc1 != 0 || rc2 != 0 {
+                            return Err(RemoteError::Io(
+                                "XTest horizontal scroll failed".to_string(),
+                            ));
                         }
                     }
                 }
@@ -177,6 +181,9 @@ impl X11InputInjector {
                         &mut keycode,
                     )
                 };
+                if rc == -3 || rc == -1 {
+                    return Err(RemoteError::Io("XTest key injection failed".to_string()));
+                }
                 if rc == 0 && keycode != 0 {
                     self.tracker.record_keycode(keycode, pressed);
                 }

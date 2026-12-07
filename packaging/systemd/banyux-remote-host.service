@@ -9,7 +9,6 @@ ExecStart=/usr/bin/banyux-remote-host serve
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes
-PrivateTmp=yes
 ProtectControlGroups=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes

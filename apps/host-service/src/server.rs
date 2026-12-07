@@ -9,19 +9,24 @@ use remote_core::fs_safe::{ensure_current_process_not_root, sanitize_text};
 use remote_core::identity::{extract_and_verify_cert_spki_hex, DeviceIdentity};
 use remote_core::network::validate_bind_addrs;
 use remote_core::pairing::{
-    decode_hex_32, PairWireRequest, PairWireResponse, PairingManager, PairingTicket,
+    decode_hex_32, encode_hex_32, PairWireRequest, PairWireResponse, PairingManager, PairingTicket,
     PAIRING_EXPORTER_LABEL,
 };
 use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::{read_frame, write_frame, Channel, RawFrame};
 use remote_core::transport::{build_mtls_server_config, TrustedPeerSet, ALPN_PAIR, ALPN_SESSION};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
-use tokio_rustls::{server::TlsStream, TlsAcceptor};
+use tokio::sync::{oneshot, Notify, Semaphore};
+use tokio_rustls::rustls::server::Acceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::LazyConfigAcceptor;
 
 struct ActiveLeaseEntry {
     lease_id: u64,
@@ -110,7 +115,7 @@ impl DesktopLeaseManager {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingPairApproval {
     pub client_device_id: String,
     pub client_spki_sha256: String,
@@ -122,6 +127,11 @@ pub struct PendingPairApproval {
 
 pub type PairingApproverFn =
     Arc<dyn Fn(&PendingPairApproval) -> Option<PermissionsMask> + Send + Sync>;
+
+struct PendingIpcPairWaiter {
+    info: PendingPairApproval,
+    tx: oneshot::Sender<Option<PermissionsMask>>,
+}
 
 #[derive(Debug, Clone)]
 pub struct HostStatusSnapshot {
@@ -140,6 +150,7 @@ struct SharedHostState {
     audit: Option<SecurityAuditLog>,
     pairing_mgr: Mutex<PairingManager>,
     approver: Mutex<Option<PairingApproverFn>>,
+    pending_ipc_pairings: Mutex<HashMap<String, PendingIpcPairWaiter>>,
     live_sessions: Mutex<Vec<SessionControlHandle>>,
     desktop_leases: DesktopLeaseManager,
 }
@@ -166,6 +177,33 @@ impl HostController {
         if let Ok(mut g) = self.shared.approver.lock() {
             *g = Some(cb);
         }
+    }
+
+    pub fn list_pending_pairings(&self) -> Vec<PendingPairApproval> {
+        let Ok(g) = self.shared.pending_ipc_pairings.lock() else {
+            return Vec::new();
+        };
+        g.values().map(|w| w.info.clone()).collect()
+    }
+
+    pub fn decide_pending_pairing(
+        &self,
+        client_device_id: &str,
+        decision: Option<PermissionsMask>,
+    ) -> Result<(), RemoteError> {
+        let waiter = self
+            .shared
+            .pending_ipc_pairings
+            .lock()
+            .map_err(|_| RemoteError::Io("Pending pairing lock poisoned".to_string()))?
+            .remove(client_device_id);
+        let Some(w) = waiter else {
+            return Err(RemoteError::NotFound(format!(
+                "No pending pairing request for '{client_device_id}'"
+            )));
+        };
+        let _ = w.tx.send(decision);
+        Ok(())
     }
 
     pub fn revoke_device(&self, device_id: &str) -> Result<(), RemoteError> {
@@ -255,7 +293,8 @@ impl HostController {
 pub struct HostServer {
     listener: TcpListener,
     local_addr: SocketAddr,
-    acceptor: TlsAcceptor,
+    session_tls_cfg: Arc<ServerConfig>,
+    pair_tls_cfg: Option<Arc<ServerConfig>>,
     shared: Arc<SharedHostState>,
 }
 
@@ -284,10 +323,9 @@ impl HostServer {
         trusted: TrustedPeerSet,
     ) -> Result<Self, RemoteError> {
         ensure_current_process_not_root()?;
-        let server_cfg = build_mtls_server_config(&host_identity, trusted.clone(), false)?;
+        let session_tls_cfg = build_mtls_server_config(&host_identity, trusted.clone(), false)?;
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
-        let acceptor = TlsAcceptor::from(server_cfg);
         let shared = Arc::new(SharedHostState {
             host_device_id: host_identity.device_id().to_string(),
             host_spki_hex: host_identity.spki_sha256_hex().to_string(),
@@ -297,13 +335,15 @@ impl HostServer {
             audit: None,
             pairing_mgr: Mutex::new(PairingManager::new()),
             approver: Mutex::new(None),
+            pending_ipc_pairings: Mutex::new(HashMap::new()),
             live_sessions: Mutex::new(Vec::new()),
             desktop_leases: DesktopLeaseManager::new(),
         });
         Ok(Self {
             listener,
             local_addr,
-            acceptor,
+            session_tls_cfg,
+            pair_tls_cfg: None,
             shared,
         })
     }
@@ -318,10 +358,14 @@ impl HostServer {
         validate_bind_addrs(&[addr], store.host_config().allow_all_interfaces)?;
         let trusted = TrustedPeerSet::new();
         store.sync_trusted_peer_set(&trusted);
-        let server_cfg = build_mtls_server_config(&host_identity, trusted.clone(), true)?;
+        let session_tls_cfg = build_mtls_server_config(&host_identity, trusted.clone(), false)?;
+        let pair_tls_cfg = Some(build_mtls_server_config(
+            &host_identity,
+            trusted.clone(),
+            true,
+        )?);
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
-        let acceptor = TlsAcceptor::from(server_cfg);
         let shared = Arc::new(SharedHostState {
             host_device_id: host_identity.device_id().to_string(),
             host_spki_hex: host_identity.spki_sha256_hex().to_string(),
@@ -331,13 +375,15 @@ impl HostServer {
             audit: Some(audit),
             pairing_mgr: Mutex::new(PairingManager::new()),
             approver: Mutex::new(None),
+            pending_ipc_pairings: Mutex::new(HashMap::new()),
             live_sessions: Mutex::new(Vec::new()),
             desktop_leases: DesktopLeaseManager::new(),
         });
         Ok(Self {
             listener,
             local_addr,
-            acceptor,
+            session_tls_cfg,
+            pair_tls_cfg,
             shared,
         })
     }
@@ -353,19 +399,43 @@ impl HostServer {
     }
 
     pub async fn serve(self) -> Result<(), RemoteError> {
+        let handshake_sem = Arc::new(Semaphore::new(64));
         loop {
             let (tcp, peer_addr) = self.listener.accept().await?;
             let _ = tcp.set_nodelay(true);
-            let acceptor = self.acceptor.clone();
+            let Ok(permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
+                continue;
+            };
+            let session_cfg = Arc::clone(&self.session_tls_cfg);
+            let pair_cfg = self.pair_tls_cfg.clone();
             let shared = Arc::clone(&self.shared);
             tokio::spawn(async move {
-                let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                let hs_res = tokio::time::timeout(Duration::from_secs(5), async {
+                    let lazy = LazyConfigAcceptor::new(Acceptor::default(), tcp);
+                    let start = lazy.await?;
+                    let wants_pair = start.client_hello().alpn().is_some_and(|mut it| {
+                        it.any(|proto| proto == ALPN_PAIR)
+                            && !start
+                                .client_hello()
+                                .alpn()
+                                .is_some_and(|mut it2| it2.any(|p| p == ALPN_SESSION))
+                    });
+                    let chosen = match (wants_pair, pair_cfg) {
+                        (true, Some(pcfg)) => pcfg,
+                        _ => session_cfg,
+                    };
+                    start.into_stream(chosen).await
+                })
+                .await;
+                drop(permit);
+
+                let Ok(Ok(tls_stream)) = hs_res else {
                     if let Some(audit) = &shared.audit {
                         let _ = audit.record(
                             "tls_handshake_failed",
                             &peer_addr.to_string(),
                             None,
-                            "TLS 1.3 handshake rejected",
+                            "TLS 1.3 handshake rejected or timed out",
                         );
                     }
                     return;
@@ -399,7 +469,7 @@ impl HostServer {
                             return;
                         }
 
-                        let (client_device_id, client_name, perms) = if let Some(store) =
+                        let (client_device_id, client_name, init_perms) = if let Some(store) =
                             &shared.store
                         {
                             let Some((rec, mask)) = store.lookup_active_by_spki(&peer_spki) else {
@@ -416,14 +486,32 @@ impl HostServer {
 
                         let ctrl_handle = SessionControlHandle::new(
                             client_device_id.clone(),
-                            Arc::new(AtomicU32::new(perms.bits())),
+                            Arc::new(AtomicU32::new(init_perms.bits())),
                             Arc::new(Notify::new()),
                         )
                         .with_device_name(client_name);
+
+                        // Register into live_sessions BEFORE final re-check to eliminate revocation TOCTOU!
                         if let Ok(mut g) = shared.live_sessions.lock() {
                             g.retain(|s| !s.is_closed());
                             g.push(ctrl_handle.clone());
                         }
+                        if !shared.trusted.is_trusted(&peer_spki) {
+                            ctrl_handle.revoke_now();
+                            ctrl_handle.mark_closed();
+                            return;
+                        }
+                        if let Some(store) = &shared.store {
+                            match store.lookup_active_by_spki(&peer_spki) {
+                                Some((_, latest_mask)) => ctrl_handle.set_permissions(latest_mask),
+                                None => {
+                                    ctrl_handle.revoke_now();
+                                    ctrl_handle.mark_closed();
+                                    return;
+                                }
+                            }
+                        }
+
                         if let Some(audit) = &shared.audit {
                             let _ = audit.record(
                                 "session_connected",
@@ -508,7 +596,7 @@ async fn handle_pairing_connection(
             .pairing_mgr
             .lock()
             .map_err(|_| RemoteError::Io("Pairing lock poisoned".to_string()))?;
-        mgr.verify_and_consume_attempt(
+        mgr.verify_and_consume_with_server_proof(
             peer_addr.ip(),
             &exporter,
             &shared.host_spki_hex,
@@ -517,8 +605,8 @@ async fn handle_pairing_connection(
         )
     };
 
-    let sas_6char = match verify_res {
-        Ok(sas) => sas,
+    let (sas_6char, srv_proof) = match verify_res {
+        Ok(pair) => pair,
         Err(RemoteError::RateLimited(msg)) => {
             if let Some(audit) = &shared.audit {
                 let _ = audit.record(
@@ -569,7 +657,29 @@ async fn handle_pairing_connection(
     };
 
     let approver_opt = shared.approver.lock().ok().and_then(|g| g.clone());
-    let granted_opt = approver_opt.and_then(|cb| cb(&pending));
+    let granted_opt = if let Some(cb) = approver_opt {
+        let pending_cb = pending.clone();
+        tokio::task::spawn_blocking(move || cb(&pending_cb))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = shared.pending_ipc_pairings.lock() {
+            map.insert(
+                client_device_id.clone(),
+                PendingIpcPairWaiter {
+                    info: pending.clone(),
+                    tx,
+                },
+            );
+        }
+        let res = tokio::time::timeout(Duration::from_secs(25), rx).await;
+        if let Ok(mut map) = shared.pending_ipc_pairings.lock() {
+            map.remove(&client_device_id);
+        }
+        res.ok().and_then(Result::ok).flatten()
+    };
 
     let Some(granted_mask) = granted_opt else {
         if let Some(audit) = &shared.audit {
@@ -577,7 +687,7 @@ async fn handle_pairing_connection(
                 "pairing_declined",
                 &peer_addr.to_string(),
                 Some(&client_device_id),
-                "Host owner declined pairing request",
+                "Host owner declined or timed out pairing request",
             );
         }
         send_pair_response(
@@ -632,10 +742,10 @@ async fn handle_pairing_connection(
             host_device_id: shared.host_device_id.clone(),
             host_name,
             granted_permissions_bits: granted_mask.bits(),
+            server_proof_hmac_hex: encode_hex_32(&srv_proof),
         },
     )
     .await?;
-    let _ = Ordering::SeqCst;
     Ok(())
 }
 

@@ -10,6 +10,10 @@ PREFIX="/usr"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --prefix)
+      if [[ $# -lt 2 ]]; then
+        echo "--prefix requires a path argument" >&2
+        exit 2
+      fi
       PREFIX="$2"
       shift 2
       ;;

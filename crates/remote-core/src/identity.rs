@@ -97,16 +97,43 @@ pub fn extract_and_verify_cert_spki_hex(cert_der: &[u8]) -> Result<String, Remot
 
 const IDENTITY_FILENAME: &str = "identity.key";
 
+fn role_identity_filename(role: &str) -> String {
+    let clean: String = role
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean.is_empty() {
+        IDENTITY_FILENAME.to_string()
+    } else {
+        format!("{clean}_identity.key")
+    }
+}
+
 pub struct IdentityStore;
 
 impl IdentityStore {
     pub fn load_or_create_file_only(dir: &Path) -> Result<DeviceIdentity, RemoteError> {
+        Self::load_or_create_named_file(dir, IDENTITY_FILENAME)
+    }
+
+    pub fn load_or_create_file_only_for_role(
+        dir: &Path,
+        role: &str,
+    ) -> Result<DeviceIdentity, RemoteError> {
+        let fname = role_identity_filename(role);
+        Self::load_or_create_named_file(dir, &fname)
+    }
+
+    fn load_or_create_named_file(
+        dir: &Path,
+        filename: &str,
+    ) -> Result<DeviceIdentity, RemoteError> {
         std::fs::create_dir_all(dir)?;
-        if let Some((bytes, mode)) = read_regular_file_nofollow(dir, IDENTITY_FILENAME, 16_384)? {
+        if let Some((bytes, mode)) = read_regular_file_nofollow(dir, filename, 16_384)? {
             if mode & 0o077 != 0 {
                 return Err(RemoteError::SafetyViolation(format!(
                     "Refusing '{}' with insecure permissions {:04o}; expected 0600",
-                    dir.join(IDENTITY_FILENAME).display(),
+                    dir.join(filename).display(),
                     mode & 0o777
                 )));
             }
@@ -114,16 +141,17 @@ impl IdentityStore {
         }
 
         let generated = DeviceIdentity::generate()?;
-        write_regular_file_atomic(dir, IDENTITY_FILENAME, generated.pkcs8_der(), 0o600, 0o700)?;
+        write_regular_file_atomic(dir, filename, generated.pkcs8_der(), 0o600, 0o700)?;
         Ok(generated)
     }
 
     /// Stores/loads the PKCS#8 Ed25519 private key via Freedesktop Secret Service (`libsecret` / `secret-tool`)
-    /// when a session keyring is active, falling back safely to an `O_NOFOLLOW` `0600` key file.
+    /// when a session keyring is active, falling back safely to a role-scoped `O_NOFOLLOW` `0600` key file.
     pub fn load_or_create_prefer_keyring(
         dir: &Path,
         role: &str,
     ) -> Result<DeviceIdentity, RemoteError> {
+        let role_fname = role_identity_filename(role);
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
             if let Some(hex_key) = try_keyring_lookup(role) {
                 if let Ok(der) = decode_hex_bytes(&hex_key) {
@@ -132,23 +160,17 @@ impl IdentityStore {
                     }
                 }
             }
-            if read_regular_file_nofollow(dir, IDENTITY_FILENAME, 16_384)?.is_none() {
+            if read_regular_file_nofollow(dir, &role_fname, 16_384)?.is_none() {
                 let generated = DeviceIdentity::generate()?;
                 let hex_key = encode_hex_bytes(generated.pkcs8_der());
                 if try_keyring_store(role, &hex_key) {
                     return Ok(generated);
                 }
-                write_regular_file_atomic(
-                    dir,
-                    IDENTITY_FILENAME,
-                    generated.pkcs8_der(),
-                    0o600,
-                    0o700,
-                )?;
+                write_regular_file_atomic(dir, &role_fname, generated.pkcs8_der(), 0o600, 0o700)?;
                 return Ok(generated);
             }
         }
-        Self::load_or_create_file_only(dir)
+        Self::load_or_create_named_file(dir, &role_fname)
     }
 }
 

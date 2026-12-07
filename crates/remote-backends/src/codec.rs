@@ -126,7 +126,7 @@ impl EncodedVideoPacket {
         let is_keyframe = raw[1] != 0;
         let width = u32::from(u16::from_be_bytes([raw[2], raw[3]]));
         let height = u32::from(u16::from_be_bytes([raw[4], raw[5]]));
-        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
             return Err(RemoteError::ProtocolViolation(
                 "Invalid video frame dimensions".to_string(),
             ));
@@ -234,9 +234,12 @@ impl FrameEncoder for DirtyTilesEncoder {
         damage_rects: &[DamageRect],
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, RemoteError> {
-        if rgba.len() < (width * height * 4) as usize {
+        let needed = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || width > 4096 || height > 4096 || rgba.len() < needed {
             return Err(RemoteError::ProtocolViolation(
-                "Input RGBA buffer smaller than width*height*4".to_string(),
+                "Input RGBA buffer invalid or smaller than width*height*4".to_string(),
             ));
         }
         let full = [DamageRect {
@@ -350,10 +353,15 @@ struct DirtyTilesDecoder {
 
 impl FrameDecoder for DirtyTilesDecoder {
     fn decode_packet(&mut self, pkt: &EncodedVideoPacket) -> Result<DecodedRgbaFrame, RemoteError> {
+        if pkt.width == 0 || pkt.height == 0 || pkt.width > 4096 || pkt.height > 4096 {
+            return Err(RemoteError::ProtocolViolation(
+                "Invalid DirtyTiles frame dimensions".to_string(),
+            ));
+        }
         if self.width != pkt.width || self.height != pkt.height {
             self.width = pkt.width;
             self.height = pkt.height;
-            self.canvas_rgba = vec![0u8; (pkt.width * pkt.height * 4) as usize];
+            self.canvas_rgba = vec![0u8; (pkt.width as usize) * (pkt.height as usize) * 4];
         }
 
         let buf = &pkt.payload;
@@ -363,10 +371,24 @@ impl FrameDecoder for DirtyTilesDecoder {
             ));
         }
         let tile_count = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+        if tile_count > 2048 {
+            return Err(RemoteError::ProtocolViolation(
+                "DirtyTiles packet exceeded 2048 tile limit".to_string(),
+            ));
+        }
+        let max_decoded_pixels = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(2);
+        let mut cumulative_pixels = 0usize;
         let mut cursor = 2usize;
 
         for _ in 0..tile_count {
-            if cursor + 13 > buf.len() {
+            let Some(hdr_end) = cursor.checked_add(13) else {
+                return Err(RemoteError::ProtocolViolation(
+                    "DirtyTiles cursor overflow".to_string(),
+                ));
+            };
+            if hdr_end > buf.len() {
                 return Err(RemoteError::ProtocolViolation(
                     "Truncated DirtyTiles tile header".to_string(),
                 ));
@@ -382,21 +404,37 @@ impl FrameDecoder for DirtyTilesDecoder {
                 buf[cursor + 11],
                 buf[cursor + 12],
             ]) as usize;
-            cursor += 13;
+            cursor = hdr_end;
 
-            if cursor + data_len > buf.len()
+            let Some(tile_end) = cursor.checked_add(data_len) else {
+                return Err(RemoteError::ProtocolViolation(
+                    "DirtyTiles data_len overflow".to_string(),
+                ));
+            };
+            if tile_end > buf.len()
                 || rw == 0
                 || rh == 0
-                || rx + rw > self.width
-                || ry + rh > self.height
+                || rx.saturating_add(rw) > self.width
+                || ry.saturating_add(rh) > self.height
             {
                 return Err(RemoteError::ProtocolViolation(
                     "Out-of-bounds DirtyTiles tile rectangle".to_string(),
                 ));
             }
+            if kind == TILE_ZSTD_LOSSLESS && (rw * rh > 64 * 64) {
+                return Err(RemoteError::ProtocolViolation(
+                    "Zstd lossless sub-tile exceeds 64x64 pixel safety cap".to_string(),
+                ));
+            }
+            cumulative_pixels = cumulative_pixels.saturating_add((rw as usize) * (rh as usize));
+            if cumulative_pixels > max_decoded_pixels {
+                return Err(RemoteError::ProtocolViolation(
+                    "DirtyTiles cumulative decoded pixel budget exceeded".to_string(),
+                ));
+            }
 
-            let tile_src = &buf[cursor..cursor + data_len];
-            cursor += data_len;
+            let tile_src = &buf[cursor..tile_end];
+            cursor = tile_end;
 
             let expected_bytes = (rw * rh * 4) as usize;
             let mut tile_rgba = vec![0u8; expected_bytes];
@@ -476,13 +514,16 @@ impl FrameEncoder for OpenH264Encoder {
         _damage_rects: &[DamageRect],
         force_keyframe: bool,
     ) -> Result<EncodedVideoPacket, RemoteError> {
+        let input_needed = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width == 0 || height == 0 || width > 4096 || height > 4096 || rgba.len() < input_needed {
+            return Err(RemoteError::ProtocolViolation(
+                "RGBA frame invalid or smaller than width*height*4".to_string(),
+            ));
+        }
         let src_slice: Vec<u8>;
         let rgba_ptr = if width == self.width && height == self.height {
-            if rgba.len() < (self.width * self.height * 4) as usize {
-                return Err(RemoteError::ProtocolViolation(
-                    "RGBA frame smaller than encoder dimensions".to_string(),
-                ));
-            }
             rgba.as_ptr()
         } else {
             // Crop/pad to encoder's even dimensions

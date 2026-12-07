@@ -58,12 +58,15 @@ GtkWidget *bdr_vte_new(void) {
 }
 
 void bdr_vte_feed(GtkWidget *w, const uint8_t *data, size_t len) {
-    if (!w || !data || len == 0) return;
+    if (!w || !VTE_IS_TERMINAL(w) || !data || len == 0) return;
+    if (len > (size_t)G_MAXSSIZE) {
+        len = (size_t)G_MAXSSIZE;
+    }
     vte_terminal_feed(VTE_TERMINAL(w), (const char *)data, (gssize)len);
 }
 
 void bdr_vte_get_grid_size(GtkWidget *w, int *out_cols, int *out_rows) {
-    if (!w) {
+    if (!w || !VTE_IS_TERMINAL(w)) {
         if (out_cols) *out_cols = 80;
         if (out_rows) *out_rows = 24;
         return;
@@ -80,9 +83,19 @@ void bdr_vte_connect_commit(
     void *user_data,
     BdrDestroyNotify destroy_fn
 ) {
-    if (!w || !cb) return;
+    if (!w || !VTE_IS_TERMINAL(w) || !cb) {
+        if (destroy_fn && user_data) {
+            destroy_fn(user_data);
+        }
+        return;
+    }
     BdrCommitClosure *cl = (BdrCommitClosure *)calloc(1, sizeof(BdrCommitClosure));
-    if (!cl) return;
+    if (!cl) {
+        if (destroy_fn && user_data) {
+            destroy_fn(user_data);
+        }
+        return;
+    }
     cl->cb = cb;
     cl->user_data = user_data;
     cl->destroy_fn = destroy_fn;

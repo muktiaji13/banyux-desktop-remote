@@ -37,6 +37,8 @@ pub enum PairWireResponse {
         host_device_id: String,
         host_name: String,
         granted_permissions_bits: u32,
+        #[serde(default)]
+        server_proof_hmac_hex: String,
     },
     Rejected {
         code: String,
@@ -97,6 +99,40 @@ pub fn verify_pairing_hmac(
     candidate_proof: &[u8; 32],
 ) -> bool {
     let expected = compute_pairing_hmac(code, tls_exporter, host_spki_hex, client_spki_hex);
+    expected.ct_eq(candidate_proof).into()
+}
+
+pub fn compute_server_pairing_hmac(
+    code: &str,
+    tls_exporter: &[u8; 32],
+    host_spki_hex: &str,
+    client_spki_hex: &str,
+) -> [u8; 32] {
+    let norm_code = normalize_pairing_code(code);
+    let mut mac = match HmacSha256::new_from_slice(norm_code.as_bytes()) {
+        Ok(m) => m,
+        Err(_) => return [0u8; 32],
+    };
+    mac.update(b"bdr-pair-srv-v1:");
+    mac.update(tls_exporter);
+    mac.update(b":");
+    mac.update(host_spki_hex.to_ascii_lowercase().as_bytes());
+    mac.update(b":");
+    mac.update(client_spki_hex.to_ascii_lowercase().as_bytes());
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+pub fn verify_server_pairing_hmac(
+    code: &str,
+    tls_exporter: &[u8; 32],
+    host_spki_hex: &str,
+    client_spki_hex: &str,
+    candidate_proof: &[u8; 32],
+) -> bool {
+    let expected = compute_server_pairing_hmac(code, tls_exporter, host_spki_hex, client_spki_hex);
     expected.ct_eq(candidate_proof).into()
 }
 
@@ -173,8 +209,32 @@ impl PairingManager {
         client_spki_hex: &str,
         proof_hmac: &[u8; 32],
     ) -> Result<String, RemoteError> {
+        let (sas, _srv_proof) = self.verify_and_consume_with_server_proof(
+            peer_ip,
+            tls_exporter,
+            host_spki_hex,
+            client_spki_hex,
+            proof_hmac,
+        )?;
+        Ok(sas)
+    }
+
+    pub fn verify_and_consume_with_server_proof(
+        &mut self,
+        peer_ip: IpAddr,
+        tls_exporter: &[u8; 32],
+        host_spki_hex: &str,
+        client_spki_hex: &str,
+        proof_hmac: &[u8; 32],
+    ) -> Result<(String, [u8; 32]), RemoteError> {
         let now = Instant::now();
         let window = Duration::from_secs(60);
+        if self.ip_failures.len() > 256 {
+            self.ip_failures.retain(|_, v| {
+                v.retain(|ts| now.saturating_duration_since(*ts) < window);
+                !v.is_empty()
+            });
+        }
         let history = self.ip_failures.entry(peer_ip).or_default();
         history.retain(|ts| now.saturating_duration_since(*ts) < window);
         if history.len() >= MAX_PAIRING_ATTEMPTS_PER_MIN {
@@ -215,8 +275,10 @@ impl PairingManager {
             ));
         }
 
+        let srv_proof =
+            compute_server_pairing_hmac(&ticket.code, tls_exporter, host_spki_hex, client_spki_hex);
         // Valid single-use proof: consume ticket immediately so replay is impossible
         self.active = None;
-        Ok(derive_sas_6char(tls_exporter))
+        Ok((derive_sas_6char(tls_exporter), srv_proof))
     }
 }

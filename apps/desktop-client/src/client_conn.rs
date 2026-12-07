@@ -9,8 +9,8 @@ use remote_core::fs_safe::ensure_current_process_not_root;
 use remote_core::identity::{extract_and_verify_cert_spki_hex, DeviceIdentity};
 use remote_core::network::{ConnectionProfile, DialDiagnostics, EndpointAttempt};
 use remote_core::pairing::{
-    compute_pairing_hmac, derive_sas_6char, encode_hex_32, PairWireRequest, PairWireResponse,
-    PAIRING_EXPORTER_LABEL,
+    compute_pairing_hmac, decode_hex_32, derive_sas_6char, encode_hex_32,
+    verify_server_pairing_hmac, PairWireRequest, PairWireResponse, PAIRING_EXPORTER_LABEL,
 };
 use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::{
@@ -22,6 +22,7 @@ use remote_core::protocol::{
 use remote_core::transfer::{
     compute_bytes_sha256_hex, xfer_msg, DownloadMetaWire, DownloadReqWire, OverwritePolicy,
     TransferErrorWire, UploadDoneWire, UploadOfferWire, UploadReadyWire, FILE_CHUNK_SIZE,
+    MAX_TRANSFER_FILE_BYTES,
 };
 use remote_core::transport::{build_pinned_client_config, ALPN_PAIR, ALPN_SESSION};
 use std::collections::HashMap;
@@ -35,9 +36,12 @@ use tokio::task::JoinHandle;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
-type ShellRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
-type XferRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
-type VideoRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
+const CLIENT_STREAM_CHANNEL_CAP: usize = 256;
+const MAX_IN_MEMORY_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+type ShellRouteMap = Arc<Mutex<HashMap<u16, mpsc::Sender<RawFrame>>>>;
+type XferRouteMap = Arc<Mutex<HashMap<u16, mpsc::Sender<RawFrame>>>>;
+type VideoRouteMap = Arc<Mutex<HashMap<u16, mpsc::Sender<RawFrame>>>>;
 type InputReplyMap = Arc<Mutex<HashMap<u16, oneshot::Sender<RawFrame>>>>;
 type PongWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
 type ProbeWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<(), RemoteError>>>>>;
@@ -55,7 +59,7 @@ pub struct RemoteShellHandle {
     stream_id: u16,
     remote_pid: u32,
     writer: PriorityWriterHandle,
-    rx: mpsc::UnboundedReceiver<RawFrame>,
+    rx: mpsc::Receiver<RawFrame>,
     routes: ShellRouteMap,
 }
 
@@ -133,7 +137,7 @@ pub struct RemoteDesktopStreamHandle {
     codec: CodecKind,
     decoder: Box<dyn FrameDecoder>,
     writer: PriorityWriterHandle,
-    rx: mpsc::UnboundedReceiver<RawFrame>,
+    rx: mpsc::Receiver<RawFrame>,
     routes: VideoRouteMap,
 }
 
@@ -273,13 +277,35 @@ impl RemoteClientSession {
                 host_device_id,
                 host_name,
                 granted_permissions_bits,
-            } => Ok(PairOutcome {
-                host_device_id,
-                host_name,
-                host_spki_sha256: host_spki_hex,
-                sas_6char,
-                granted_permissions: PermissionsMask::from_bits_truncate(granted_permissions_bits),
-            }),
+                server_proof_hmac_hex,
+            } => {
+                let srv_proof = decode_hex_32(&server_proof_hmac_hex).map_err(|_| {
+                    RemoteError::AuthenticationFailed(
+                        "Host returned missing or malformed TLS-exporter pairing proof".to_string(),
+                    )
+                })?;
+                if !verify_server_pairing_hmac(
+                    pairing_code,
+                    &exporter,
+                    &host_spki_hex,
+                    client_identity.spki_sha256_hex(),
+                    &srv_proof,
+                ) {
+                    return Err(RemoteError::AuthenticationFailed(
+                        "Host failed mutual TLS-exporter pairing proof verification (possible MITM)"
+                            .to_string(),
+                    ));
+                }
+                Ok(PairOutcome {
+                    host_device_id,
+                    host_name,
+                    host_spki_sha256: host_spki_hex,
+                    sas_6char,
+                    granted_permissions: PermissionsMask::from_bits_truncate(
+                        granted_permissions_bits,
+                    ),
+                })
+            }
             PairWireResponse::Rejected { code, message } => {
                 if code == "rate_limited" {
                     Err(RemoteError::RateLimited(message))
@@ -423,7 +449,7 @@ impl RemoteClientSession {
                             .ok()
                             .and_then(|g| g.get(&frame.stream_id).cloned());
                         if let Some(tx) = sender {
-                            let _ = tx.send(frame);
+                            let _ = tx.send(frame).await;
                         }
                     }
                     Channel::FileTransfer => {
@@ -432,7 +458,7 @@ impl RemoteClientSession {
                             .ok()
                             .and_then(|g| g.get(&frame.stream_id).cloned());
                         if let Some(tx) = sender {
-                            let _ = tx.send(frame);
+                            let _ = tx.send(frame).await;
                         }
                     }
                     Channel::DesktopVideo => {
@@ -441,7 +467,8 @@ impl RemoteClientSession {
                             .ok()
                             .and_then(|g| g.get(&frame.stream_id).cloned());
                         if let Some(tx) = sender {
-                            let _ = tx.send(frame);
+                            // Drop stale video frame on client receiver overflow rather than stalling control/shell!
+                            let _ = tx.try_send(frame);
                         }
                     }
                     Channel::DesktopInput | Channel::Clipboard => {
@@ -700,7 +727,7 @@ impl RemoteClientSession {
         scale_percent: u8,
     ) -> Result<RemoteDesktopStreamHandle, RemoteError> {
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(CLIENT_STREAM_CHANNEL_CAP);
         if let Ok(mut g) = self.video_routes.lock() {
             g.insert(sid, tx);
         }
@@ -790,7 +817,7 @@ impl RemoteClientSession {
             ));
         }
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(CLIENT_STREAM_CHANNEL_CAP);
         if let Ok(mut g) = self.shell_routes.lock() {
             g.insert(sid, tx);
         }
@@ -838,7 +865,7 @@ impl RemoteClientSession {
         overwrite_policy: OverwritePolicy,
     ) -> Result<String, RemoteError> {
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(CLIENT_STREAM_CHANNEL_CAP);
         if let Ok(mut g) = self.xfer_routes.lock() {
             g.insert(sid, tx);
         }
@@ -932,7 +959,7 @@ impl RemoteClientSession {
 
     pub async fn download_bytes(&self, relative_path: &str) -> Result<Vec<u8>, RemoteError> {
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(CLIENT_STREAM_CHANNEL_CAP);
         if let Ok(mut g) = self.xfer_routes.lock() {
             g.insert(sid, tx);
         }
@@ -966,6 +993,14 @@ impl RemoteClientSession {
                 ));
             }
             let meta: DownloadMetaWire = serde_json::from_slice(&meta_frame.payload)?;
+            if meta.total_bytes > MAX_TRANSFER_FILE_BYTES
+                || meta.total_bytes > MAX_IN_MEMORY_DOWNLOAD_BYTES
+            {
+                return Err(RemoteError::SafetyViolation(format!(
+                    "Remote download size ({}) exceeds safe memory buffer cap ({} B)",
+                    meta.total_bytes, MAX_IN_MEMORY_DOWNLOAD_BYTES
+                )));
+            }
             let mut out = Vec::with_capacity(meta.total_bytes.min(16 * 1024 * 1024) as usize);
 
             loop {

@@ -3,7 +3,7 @@
 
 use banyux_desktop_client::client_conn::RemoteClientSession;
 use remote_core::config::ConfigStore;
-use remote_core::fs_safe::ensure_current_process_not_root;
+use remote_core::fs_safe::{ensure_current_process_not_root, write_regular_file_atomic};
 use remote_core::identity::IdentityStore;
 use remote_core::network::discover_network_interfaces;
 use remote_core::transfer::OverwritePolicy;
@@ -253,7 +253,18 @@ async fn main() {
                 };
                 match sess.download_bytes(remote_rel).await {
                     Ok(bytes) => {
-                        if let Err(e) = std::fs::write(local_out, &bytes) {
+                        let dst_path = Path::new(local_out);
+                        let parent = dst_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        let Some(fname) = dst_path.file_name().and_then(|n| n.to_str()) else {
+                            eprintln!("Invalid output filename '{local_out}'");
+                            std::process::exit(2);
+                        };
+                        if let Err(e) =
+                            write_regular_file_atomic(parent, fname, &bytes, 0o600, 0o700)
+                        {
                             eprintln!("Failed writing '{local_out}': {e}");
                             std::process::exit(1);
                         }

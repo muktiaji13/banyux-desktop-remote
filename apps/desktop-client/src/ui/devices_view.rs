@@ -31,6 +31,7 @@ pub struct DevicesView {
     pub addr_entry: gtk4::Entry,
     pub code_entry: gtk4::Entry,
     pub pair_btn: gtk4::Button,
+    pub confirm_sas_btn: gtk4::Button,
     pub gen_ticket_btn: gtk4::Button,
     pub ticket_label: gtk4::Label,
     pub feedback_label: gtk4::Label,
@@ -78,9 +79,14 @@ impl DevicesView {
         let pair_btn = gtk4::Button::with_label("Pair & Pin");
         pair_btn.add_css_class("bdr-btn-primary");
 
+        let confirm_sas_btn = gtk4::Button::with_label("Confirm SAS");
+        confirm_sas_btn.add_css_class("bdr-btn-ghost");
+        confirm_sas_btn.set_visible(false);
+
         form_row.append(&addr_entry);
         form_row.append(&code_entry);
         form_row.append(&pair_btn);
+        form_row.append(&confirm_sas_btn);
 
         pair_card.append(&pair_hdr);
         pair_card.append(&pair_sub);
@@ -158,6 +164,7 @@ impl DevicesView {
             addr_entry,
             code_entry,
             pair_btn,
+            confirm_sas_btn,
             gen_ticket_btn,
             ticket_label,
             feedback_label,

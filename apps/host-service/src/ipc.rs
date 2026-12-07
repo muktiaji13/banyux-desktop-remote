@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
-use crate::server::HostController;
+use crate::server::{HostController, PendingPairApproval};
 use remote_core::config::TrustedDeviceRecord;
 use remote_core::error::RemoteError;
+use remote_core::fs_safe::{open_dir_nofollow, validate_single_filename};
 use remote_core::permissions::PermissionsMask;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+
+static UMASK_BIND_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -19,6 +24,12 @@ pub enum IpcCommand {
     GetStatus,
     IssuePairingCode {
         ttl_secs: u64,
+    },
+    ListPendingPairings,
+    DecidePairing {
+        client_device_id: String,
+        approve: bool,
+        permissions_bits: u32,
     },
     ListDevices,
     RevokeDevice {
@@ -49,6 +60,9 @@ pub enum IpcResponse {
         code: String,
         ttl_secs: u64,
     },
+    PendingPairings {
+        pending: Vec<PendingPairApproval>,
+    },
     Devices {
         devices: Vec<DeviceSummary>,
     },
@@ -66,14 +80,52 @@ pub struct HostIpcServer {
 
 impl HostIpcServer {
     pub fn bind(sock_path: &Path, controller: HostController) -> Result<Self, RemoteError> {
-        if let Some(parent) = sock_path.parent() {
-            fs::create_dir_all(parent)?;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        let Some(parent) = sock_path.parent() else {
+            return Err(RemoteError::Config(
+                "IPC socket path has no parent directory".to_string(),
+            ));
+        };
+        let Some(fname) = sock_path.file_name().and_then(|n| n.to_str()) else {
+            return Err(RemoteError::Config(
+                "Invalid IPC socket filename".to_string(),
+            ));
+        };
+        let c_fname = validate_single_filename(fname)?;
+
+        fs::create_dir_all(parent)?;
+        let dir_file = open_dir_nofollow(parent)?;
+        let expected_uid = unsafe { libc::geteuid() };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(dir_file.as_raw_fd(), &mut st) } != 0 {
+            return Err(RemoteError::Io(
+                "fstat failed on IPC parent directory".to_string(),
+            ));
         }
-        if sock_path.exists() {
-            let _ = fs::remove_file(sock_path);
+        if st.st_uid != expected_uid {
+            return Err(RemoteError::SafetyViolation(
+                "IPC runtime directory is not owned by current user".to_string(),
+            ));
         }
-        let listener = UnixListener::bind(sock_path)?;
+        if unsafe { libc::fchmod(dir_file.as_raw_fd(), 0o700) } != 0 {
+            return Err(RemoteError::Io(
+                "fchmod(0700) failed on IPC runtime directory".to_string(),
+            ));
+        }
+
+        // Safely unlink any stale socket entry in our verified 0700 directory without following symlinks
+        let _ = unsafe { libc::unlinkat(dir_file.as_raw_fd(), c_fname.as_ptr(), 0) };
+
+        let listener = {
+            let _g = UMASK_BIND_LOCK
+                .lock()
+                .map_err(|_| RemoteError::Io("IPC bind mutex poisoned".to_string()))?;
+            let prev_umask = unsafe { libc::umask(0o077) };
+            let res = UnixListener::bind(sock_path);
+            unsafe {
+                libc::umask(prev_umask);
+            }
+            res?
+        };
         fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
         Ok(Self {
             listener,
@@ -136,6 +188,22 @@ fn dispatch_ipc(ctrl: &HostController, cmd: IpcCommand) -> IpcResponse {
             IpcResponse::PairingCode {
                 code: ticket.code,
                 ttl_secs: ticket.ttl.as_secs(),
+            }
+        }
+        IpcCommand::ListPendingPairings => IpcResponse::PendingPairings {
+            pending: ctrl.list_pending_pairings(),
+        },
+        IpcCommand::DecidePairing {
+            client_device_id,
+            approve,
+            permissions_bits,
+        } => {
+            let decision = approve.then(|| PermissionsMask::from_bits_truncate(permissions_bits));
+            match ctrl.decide_pending_pairing(&client_device_id, decision) {
+                Ok(()) => IpcResponse::Ok,
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
             }
         }
         IpcCommand::ListDevices => {

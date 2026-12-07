@@ -6,7 +6,7 @@ use remote_backends::capture::{
     open_capture_backend_for_caps, AdaptiveStreamGovernor, DamageRect, DesktopCaptureBackend,
 };
 use remote_backends::codec::{create_encoder, CodecKind, FrameEncoder};
-use remote_backends::probe::{probe_desktop_session, LockState};
+use remote_backends::probe::{cached_session_lock_state, probe_desktop_session, LockState};
 use remote_backends::pty::PtySession;
 use remote_backends::x11_input::{evaluate_input_lock_gate, X11InputInjector};
 use remote_core::config::HostConfig;
@@ -154,6 +154,7 @@ where
 
     let mut ptys: HashMap<u16, ActivePtyEntry> = HashMap::new();
     let mut uploads: HashMap<u16, ActiveUploadSink> = HashMap::new();
+    let mut downloads: HashMap<u16, Arc<AtomicBool>> = HashMap::new();
     let mut desktop_streams: HashMap<u16, ActiveDesktopStreamEntry> = HashMap::new();
     let mut input_injector: Option<X11InputInjector> = None;
     let mut last_clipboard_text = String::new();
@@ -188,6 +189,9 @@ where
                     }
                     if !cur_perms.contains(PermissionsMask::FILE_WRITE) {
                         uploads.clear();
+                    }
+                    if !cur_perms.contains(PermissionsMask::FILE_READ) {
+                        cancel_all_downloads(&mut downloads);
                     }
                     if !cur_perms.contains(PermissionsMask::DESKTOP_VIEW) {
                         desktop_streams.clear();
@@ -261,10 +265,11 @@ where
                         if let Some(sb) = sandbox_lazy.as_ref() {
                             handle_file_transfer_frame(
                                 frame,
-                                control.permissions(),
+                                &control,
                                 sb,
                                 &writer,
                                 &mut uploads,
+                                &mut downloads,
                             )
                             .await?;
                         }
@@ -304,13 +309,26 @@ where
         }
     }
 
+    cancel_all_downloads(&mut downloads);
     drop(input_injector);
     desktop_streams.clear();
     uploads.clear();
     ptys.clear();
     drop(writer);
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), writer_task).await;
+    let mut wt = writer_task;
+    if tokio::time::timeout(std::time::Duration::from_millis(100), &mut wt)
+        .await
+        .is_err()
+    {
+        wt.abort();
+    }
     Ok(())
+}
+
+fn cancel_all_downloads(downloads: &mut HashMap<u16, Arc<AtomicBool>>) {
+    for (_, flag) in downloads.drain() {
+        flag.store(true, Ordering::SeqCst);
+    }
 }
 
 async fn send_input_error(
@@ -462,6 +480,32 @@ async fn handle_clipboard_frame(
     }
 
     last_clipboard_text.clone_from(&clip.text);
+    if std::env::var_os("DISPLAY").is_some() {
+        let txt_for_x11 = clip.text;
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let try_cmds: &[(&str, &[&str])] = &[
+                ("xclip", &["-selection", "clipboard", "-in"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ];
+            for (bin, args) in try_cmds {
+                if let Ok(mut child) = Command::new(bin)
+                    .args(*args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut sin) = child.stdin.take() {
+                        let _ = sin.write_all(txt_for_x11.as_bytes());
+                    }
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        });
+    }
     writer
         .send_p0(RawFrame {
             channel: Channel::Clipboard,
@@ -610,6 +654,7 @@ async fn handle_desktop_video_frame(
                 governor,
                 lease,
                 control.clone(),
+                host_cfg.allow_desktop_when_locked,
                 writer.clone(),
                 Arc::clone(&stop_flag),
                 Arc::clone(&stop_notify),
@@ -639,6 +684,7 @@ fn spawn_desktop_capture_worker(
     mut governor: AdaptiveStreamGovernor,
     lease: DesktopLeaseGuard,
     control: SessionControlHandle,
+    allow_desktop_when_locked: bool,
     writer: PriorityWriterHandle,
     stop_flag: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
@@ -656,6 +702,8 @@ fn spawn_desktop_capture_worker(
             && control
                 .permissions()
                 .contains(PermissionsMask::DESKTOP_VIEW)
+            && evaluate_input_lock_gate(cached_session_lock_state(), allow_desktop_when_locked)
+                .is_ok()
         {
             let cycle_t0 = Instant::now();
             match capture.capture_next_dirty() {
@@ -808,13 +856,17 @@ async fn send_xfer_error(
         .await
 }
 
+const MAX_CONCURRENT_TRANSFERS: usize = 8;
+
 async fn handle_file_transfer_frame(
     frame: RawFrame,
-    perms: PermissionsMask,
+    control: &SessionControlHandle,
     sandbox: &TransferSandbox,
     writer: &PriorityWriterHandle,
     uploads: &mut HashMap<u16, ActiveUploadSink>,
+    downloads: &mut HashMap<u16, Arc<AtomicBool>>,
 ) -> Result<(), RemoteError> {
+    let perms = control.permissions();
     let sid = frame.stream_id;
     match frame.msg_type {
         xfer_msg::UPLOAD_OFFER => {
@@ -823,6 +875,14 @@ async fn handle_file_transfer_frame(
                     writer,
                     sid,
                     &RemoteError::PermissionDenied("File Write permission not granted".to_string()),
+                )
+                .await;
+            }
+            if uploads.len() >= MAX_CONCURRENT_TRANSFERS {
+                return send_xfer_error(
+                    writer,
+                    sid,
+                    &RemoteError::SessionBusy("Too many concurrent uploads".to_string()),
                 )
                 .await;
             }
@@ -895,6 +955,9 @@ async fn handle_file_transfer_frame(
         }
         xfer_msg::CANCEL => {
             uploads.remove(&sid);
+            if let Some(flag) = downloads.remove(&sid) {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
         xfer_msg::DOWNLOAD_REQ => {
             if !perms.contains(PermissionsMask::FILE_READ) {
@@ -905,61 +968,107 @@ async fn handle_file_transfer_frame(
                 )
                 .await;
             }
+            downloads.retain(|_, f| !f.load(Ordering::SeqCst));
+            if downloads.len() >= MAX_CONCURRENT_TRANSFERS {
+                return send_xfer_error(
+                    writer,
+                    sid,
+                    &RemoteError::SessionBusy("Too many concurrent downloads".to_string()),
+                )
+                .await;
+            }
             let req: DownloadReqWire = serde_json::from_slice(&frame.payload)?;
-            match sandbox.open_verified_download_source(Path::new(&req.relative_path)) {
-                Ok((mut file, total_bytes, sha256, filename)) => {
-                    let meta_payload = serde_json::to_vec(&DownloadMetaWire {
-                        filename,
-                        total_bytes,
-                        sha256,
-                    })?;
-                    writer
-                        .send_p0(RawFrame {
-                            channel: Channel::FileTransfer,
-                            msg_type: xfer_msg::DOWNLOAD_META,
-                            stream_id: sid,
-                            payload: meta_payload,
-                        })
-                        .await?;
+            let sb_clone = sandbox.clone();
+            let rel_str = req.relative_path;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            downloads.insert(sid, Arc::clone(&cancel_flag));
 
-                    let writer_bg = writer.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
-                        loop {
-                            match file.read(&mut buf) {
-                                Ok(0) => {
-                                    let _ = tokio::runtime::Handle::current().block_on(
-                                        writer_bg.send_bulk_p2(RawFrame {
-                                            channel: Channel::FileTransfer,
-                                            msg_type: xfer_msg::DOWNLOAD_EOF,
-                                            stream_id: sid,
-                                            payload: Vec::new(),
-                                        }),
-                                    );
-                                    break;
-                                }
-                                Ok(n) => {
-                                    if tokio::runtime::Handle::current()
-                                        .block_on(writer_bg.send_bulk_p2(RawFrame {
-                                            channel: Channel::FileTransfer,
-                                            msg_type: xfer_msg::CHUNK,
-                                            stream_id: sid,
-                                            payload: buf[..n].to_vec(),
-                                        }))
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                Err(_) => break,
+            let ctrl_bg = control.clone();
+            let writer_bg = writer.clone();
+            tokio::task::spawn_blocking(move || {
+                let rt = tokio::runtime::Handle::current();
+                let open_res = sb_clone.open_verified_download_source(Path::new(&rel_str));
+                let (mut file, total_bytes, sha256, filename) = match open_res {
+                    Ok(t) => t,
+                    Err(err) => {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        let _ = rt.block_on(send_xfer_error(&writer_bg, sid, &err));
+                        return;
+                    }
+                };
+                if cancel_flag.load(Ordering::SeqCst)
+                    || ctrl_bg.is_revoked()
+                    || ctrl_bg.is_closed()
+                    || !ctrl_bg.permissions().contains(PermissionsMask::FILE_READ)
+                {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    return;
+                }
+                let Ok(meta_payload) = serde_json::to_vec(&DownloadMetaWire {
+                    filename,
+                    total_bytes,
+                    sha256,
+                }) else {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    return;
+                };
+                if rt
+                    .block_on(writer_bg.send_p0(RawFrame {
+                        channel: Channel::FileTransfer,
+                        msg_type: xfer_msg::DOWNLOAD_META,
+                        stream_id: sid,
+                        payload: meta_payload,
+                    }))
+                    .is_err()
+                {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    return;
+                }
+
+                let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+                loop {
+                    if cancel_flag.load(Ordering::SeqCst)
+                        || ctrl_bg.is_revoked()
+                        || ctrl_bg.is_closed()
+                        || !ctrl_bg.permissions().contains(PermissionsMask::FILE_READ)
+                    {
+                        let _ = rt.block_on(send_xfer_error(
+                            &writer_bg,
+                            sid,
+                            &RemoteError::PermissionDenied(
+                                "Download cancelled or File Read permission revoked".to_string(),
+                            ),
+                        ));
+                        break;
+                    }
+                    match file.read(&mut buf) {
+                        Ok(0) => {
+                            let _ = rt.block_on(writer_bg.send_bulk_p2(RawFrame {
+                                channel: Channel::FileTransfer,
+                                msg_type: xfer_msg::DOWNLOAD_EOF,
+                                stream_id: sid,
+                                payload: Vec::new(),
+                            }));
+                            break;
+                        }
+                        Ok(n) => {
+                            if rt
+                                .block_on(writer_bg.send_bulk_p2(RawFrame {
+                                    channel: Channel::FileTransfer,
+                                    msg_type: xfer_msg::CHUNK,
+                                    stream_id: sid,
+                                    payload: buf[..n].to_vec(),
+                                }))
+                                .is_err()
+                            {
+                                break;
                             }
                         }
-                    });
+                        Err(_) => break,
+                    }
                 }
-                Err(err) => {
-                    send_xfer_error(writer, sid, &err).await?;
-                }
-            }
+                cancel_flag.store(true, Ordering::SeqCst);
+            });
         }
         _ => {}
     }
@@ -1025,16 +1134,34 @@ async fn handle_pty_frame(
             ptys.insert(sid, ActivePtyEntry { pty, reader_task });
         }
         pty_msg::DATA => {
+            let mut exited = false;
             if let Some(entry) = ptys.get(&sid) {
-                entry.pty.write_all(&frame.payload).await?;
+                if entry.reader_task.is_finished()
+                    || entry.pty.write_all(&frame.payload).await.is_err()
+                {
+                    exited = true;
+                }
+            }
+            if exited {
+                if let Some(mut entry) = ptys.remove(&sid) {
+                    entry.pty.terminate_and_reap();
+                }
             }
         }
         pty_msg::RESIZE => {
             if frame.payload.len() == 4 {
                 let cols = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
                 let rows = u16::from_be_bytes([frame.payload[2], frame.payload[3]]);
+                let mut exited = false;
                 if let Some(entry) = ptys.get(&sid) {
-                    entry.pty.resize(cols, rows)?;
+                    if entry.reader_task.is_finished() || entry.pty.resize(cols, rows).is_err() {
+                        exited = true;
+                    }
+                }
+                if exited {
+                    if let Some(mut entry) = ptys.remove(&sid) {
+                        entry.pty.terminate_and_reap();
+                    }
                 }
             }
         }

@@ -19,22 +19,21 @@ Host Owner (banyux-remote-host)                Client (banyux-remote / gtk)
    RFC 8446 Exporter secret E:
    export("EXPORTER-banyux-pair-v1")
 4. Client computes proof:
-   P = HMAC-SHA256(normalized_code,
-       "BDR-PAIR-PROOF-v1" || E
-       || host_spki_hex || client_spki_hex)
-                                  <-- PairWireRequest { name, os, P } --
+   P_c = HMAC-SHA256(normalized_code,
+         "bdr-pair-v1:" || E || ":"
+         || host_spki_hex || ":" || client_spki_hex)
+                                  <-- PairWireRequest { name, os, P_c } --
 5. Host checks per-IP rate limit
    (5 attempts / 60s) & constant-time
-   verifies P against active ticket.
-6. Both sides derive 6-char SAS
-   from E (e.g. "9F4A2C") and prompt
-   host owner to approve & select
-   PermissionsMask.
-                                  -- PairWireResponse::Accepted ------->
-7. Host persists client SPKI + grants
-   atomically in devices.toml &
-   permissions.toml; Client pins
-   host SPKI SHA-256 permanently.
+   verifies P_c, derives 6-char SAS
+   from E, prompts host owner, and
+   returns mutual server proof P_s
+   ("bdr-pair-srv-v1:").
+                                  -- PairWireResponse::Accepted { P_s } ->
+7. Host persists inbound client SPKI
+   in devices.toml; Client verifies P_s
+   + SAS and pins outbound host in
+   known_hosts.toml.
 ```
 
 ---

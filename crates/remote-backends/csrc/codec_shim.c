@@ -2,6 +2,7 @@
 /* Copyright (C) 2026 Mukutist */
 
 #include <stdbool.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -247,11 +248,18 @@ int bdr_h264_enc_encode(
     size_t written = 0;
     for (int i = 0; i < bs.iLayerNum; ++i) {
         const SLayerBSInfo *layer = &bs.sLayerInfo[i];
+        if (!layer->pBsBuf || layer->iNalCount < 0) {
+            continue;
+        }
         size_t layer_size = 0;
         for (int n = 0; n < layer->iNalCount; ++n) {
-            layer_size += (size_t)layer->pNalLengthInByte[n];
+            int nal_bytes = layer->pNalLengthInByte[n];
+            if (nal_bytes < 0 || (size_t)nal_bytes > out_cap - layer_size) {
+                return -3;
+            }
+            layer_size += (size_t)nal_bytes;
         }
-        if (written + layer_size > out_cap) {
+        if (layer_size > out_cap - written) {
             return -3;
         }
         memcpy(out_buf + written, layer->pBsBuf, layer_size);
@@ -312,7 +320,7 @@ int bdr_h264_dec_decode(
     int *out_w,
     int *out_h
 ) {
-    if (!handle || !nal_buf || !out_rgba || !out_w || !out_h) {
+    if (!handle || !nal_buf || !out_rgba || !out_w || !out_h || nal_len > (size_t)INT_MAX) {
         return -1;
     }
     BdrH264Dec *ctx = (BdrH264Dec *)handle;

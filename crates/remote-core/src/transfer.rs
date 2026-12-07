@@ -289,7 +289,7 @@ impl TransferSandbox {
                 libc::openat(
                     cur_dir.as_raw_fd(),
                     c_leaf.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                 )
             };
             if file_fd < 0 {
@@ -317,6 +317,12 @@ impl TransferSandbox {
                 return Err(RemoteError::SafetyViolation(
                     "Download target is not a regular file".to_string(),
                 ));
+            }
+            let cur_fl = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            if cur_fl >= 0 {
+                let _ = unsafe {
+                    libc::fcntl(file.as_raw_fd(), libc::F_SETFL, cur_fl & !libc::O_NONBLOCK)
+                };
             }
             let total = st.st_size.max(0) as u64;
             if total > MAX_TRANSFER_FILE_BYTES {

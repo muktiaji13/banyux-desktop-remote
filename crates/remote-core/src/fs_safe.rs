@@ -129,7 +129,7 @@ pub fn read_regular_file_nofollow(
         libc::openat(
             dir_file.as_raw_fd(),
             c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -160,6 +160,10 @@ pub fn read_regular_file_nofollow(
             "Refusing non-regular file '{}'",
             sanitize_text(filename)
         )));
+    }
+    let cur_fl = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if cur_fl >= 0 {
+        let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, cur_fl & !libc::O_NONBLOCK) };
     }
     if (st.st_size as u64) > (max_bytes as u64) {
         return Err(RemoteError::SafetyViolation(format!(

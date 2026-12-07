@@ -68,12 +68,15 @@ impl SecurityAuditLog {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let clean_event = sanitize_text(event);
+        let clean_peer = sanitize_text(peer);
+        let clean_dev = device_id.map(sanitize_text);
         let clean_detail = sanitize_text(detail);
         let rec = AuditRecord {
             timestamp_unix: now,
-            event,
-            peer,
-            device_id,
+            event: &clean_event,
+            peer: &clean_peer,
+            device_id: clean_dev.as_deref(),
             detail: &clean_detail,
         };
         let mut line = serde_json::to_string(&rec)?;

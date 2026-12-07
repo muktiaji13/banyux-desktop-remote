@@ -135,7 +135,9 @@ impl ConfigStore {
                 grants: perm_file.grants,
             })),
         };
-        store.flush_all()?;
+        if let Ok(g) = store.inner.write() {
+            Self::flush_inner(&g)?;
+        }
         Ok(store)
     }
 
@@ -155,10 +157,12 @@ impl ConfigStore {
 
     pub fn save_host_config(&self, mut cfg: HostConfig) -> Result<(), RemoteError> {
         cfg.schema_version = CONFIG_SCHEMA_VERSION;
-        if let Ok(mut g) = self.inner.write() {
-            g.host_config = cfg;
-        }
-        self.flush_all()
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| RemoteError::Io("ConfigStore lock poisoned".to_string()))?;
+        g.host_config = cfg;
+        Self::flush_inner(&g)
     }
 
     pub fn upsert_paired_device(
@@ -168,34 +172,38 @@ impl ConfigStore {
     ) -> Result<(), RemoteError> {
         record.spki_sha256 = record.spki_sha256.to_ascii_lowercase();
         record.revoked = false;
-        if let Ok(mut g) = self.inner.write() {
-            if let Some(existing) = g
-                .devices
-                .iter_mut()
-                .find(|d| d.device_id == record.device_id || d.spki_sha256 == record.spki_sha256)
-            {
-                *existing = record.clone();
-            } else {
-                g.devices.push(record.clone());
-            }
-            g.grants.insert(record.device_id, permissions);
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| RemoteError::Io("ConfigStore lock poisoned".to_string()))?;
+        if let Some(existing) = g
+            .devices
+            .iter_mut()
+            .find(|d| d.device_id == record.device_id || d.spki_sha256 == record.spki_sha256)
+        {
+            *existing = record.clone();
+        } else {
+            g.devices.push(record.clone());
         }
-        self.flush_all()
+        g.grants.insert(record.device_id, permissions);
+        Self::flush_inner(&g)
     }
 
     pub fn revoke_device(&self, device_id: &str) -> Result<Option<String>, RemoteError> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| RemoteError::Io("ConfigStore lock poisoned".to_string()))?;
         let mut revoked_spki = None;
-        if let Ok(mut g) = self.inner.write() {
-            for dev in &mut g.devices {
-                if dev.device_id == device_id {
-                    dev.revoked = true;
-                    revoked_spki = Some(dev.spki_sha256.clone());
-                }
+        for dev in &mut g.devices {
+            if dev.device_id == device_id {
+                dev.revoked = true;
+                revoked_spki = Some(dev.spki_sha256.clone());
             }
-            g.grants.remove(device_id);
         }
+        g.grants.remove(device_id);
         if revoked_spki.is_some() {
-            self.flush_all()?;
+            Self::flush_inner(&g)?;
         }
         Ok(revoked_spki)
     }
@@ -205,22 +213,21 @@ impl ConfigStore {
         device_id: &str,
         permissions: PermissionsMask,
     ) -> Result<(), RemoteError> {
-        let mut found = false;
-        if let Ok(mut g) = self.inner.write() {
-            if g.devices
-                .iter()
-                .any(|d| d.device_id == device_id && !d.revoked)
-            {
-                g.grants.insert(device_id.to_string(), permissions);
-                found = true;
-            }
-        }
-        if !found {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| RemoteError::Io("ConfigStore lock poisoned".to_string()))?;
+        if !g
+            .devices
+            .iter()
+            .any(|d| d.device_id == device_id && !d.revoked)
+        {
             return Err(RemoteError::NotFound(format!(
                 "Active paired device '{device_id}' not found"
             )));
         }
-        self.flush_all()
+        g.grants.insert(device_id.to_string(), permissions);
+        Self::flush_inner(&g)
     }
 
     pub fn lookup_active_by_spki(
@@ -270,30 +277,115 @@ impl ConfigStore {
         }
     }
 
-    fn flush_all(&self) -> Result<(), RemoteError> {
-        let (dir, cfg_s, dev_s, perm_s) = {
-            let g = self
-                .inner
-                .read()
-                .map_err(|_| RemoteError::Io("ConfigStore lock poisoned".to_string()))?;
-            let cfg_s = toml::to_string_pretty(&g.host_config)
-                .map_err(|e| RemoteError::Config(format!("Serialize config.toml failed: {e}")))?;
-            let dev_s = toml::to_string_pretty(&DevicesFile {
-                schema_version: CONFIG_SCHEMA_VERSION,
-                devices: g.devices.clone(),
-            })
-            .map_err(|e| RemoteError::Config(format!("Serialize devices.toml failed: {e}")))?;
-            let perm_s = toml::to_string_pretty(&PermissionsFile {
-                schema_version: CONFIG_SCHEMA_VERSION,
-                grants: g.grants.clone(),
-            })
-            .map_err(|e| RemoteError::Config(format!("Serialize permissions.toml failed: {e}")))?;
-            (g.dir.clone(), cfg_s, dev_s, perm_s)
-        };
-        write_regular_file_atomic(&dir, "config.toml", cfg_s.as_bytes(), 0o600, 0o700)?;
-        write_regular_file_atomic(&dir, "devices.toml", dev_s.as_bytes(), 0o600, 0o700)?;
-        write_regular_file_atomic(&dir, "permissions.toml", perm_s.as_bytes(), 0o600, 0o700)?;
+    fn flush_inner(g: &StoreInner) -> Result<(), RemoteError> {
+        let cfg_s = toml::to_string_pretty(&g.host_config)
+            .map_err(|e| RemoteError::Config(format!("Serialize config.toml failed: {e}")))?;
+        let dev_s = toml::to_string_pretty(&DevicesFile {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            devices: g.devices.clone(),
+        })
+        .map_err(|e| RemoteError::Config(format!("Serialize devices.toml failed: {e}")))?;
+        let perm_s = toml::to_string_pretty(&PermissionsFile {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            grants: g.grants.clone(),
+        })
+        .map_err(|e| RemoteError::Config(format!("Serialize permissions.toml failed: {e}")))?;
+        write_regular_file_atomic(&g.dir, "config.toml", cfg_s.as_bytes(), 0o600, 0o700)?;
+        write_regular_file_atomic(&g.dir, "devices.toml", dev_s.as_bytes(), 0o600, 0o700)?;
+        write_regular_file_atomic(&g.dir, "permissions.toml", perm_s.as_bytes(), 0o600, 0o700)?;
         Ok(())
+    }
+}
+
+/// Outbound pinned remote host stored exclusively in `known_hosts.toml` so client pairings
+/// never grant inbound authorization on the local `banyux-remote-host` daemon.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KnownHostRecord {
+    pub host_device_id: String,
+    pub host_name: String,
+    pub spki_sha256: String,
+    pub paired_at_unix: u64,
+    pub last_endpoint: String,
+    pub granted_permissions_bits: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct KnownHostsFile {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub hosts: Vec<KnownHostRecord>,
+}
+
+struct KnownHostsInner {
+    dir: PathBuf,
+    hosts: Vec<KnownHostRecord>,
+}
+
+#[derive(Clone)]
+pub struct KnownHostsStore {
+    inner: Arc<RwLock<KnownHostsInner>>,
+}
+
+impl KnownHostsStore {
+    pub fn open(dir: PathBuf) -> Result<Self, RemoteError> {
+        std::fs::create_dir_all(&dir)?;
+        let kh_file =
+            load_toml_opt::<KnownHostsFile>(&dir, "known_hosts.toml")?.unwrap_or(KnownHostsFile {
+                schema_version: CONFIG_SCHEMA_VERSION,
+                hosts: Vec::new(),
+            });
+        Ok(Self {
+            inner: Arc::new(RwLock::new(KnownHostsInner {
+                dir,
+                hosts: kh_file.hosts,
+            })),
+        })
+    }
+
+    pub fn upsert_known_host(&self, mut record: KnownHostRecord) -> Result<(), RemoteError> {
+        record.spki_sha256 = record.spki_sha256.to_ascii_lowercase();
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| RemoteError::Io("KnownHostsStore lock poisoned".to_string()))?;
+        if let Some(existing) = g.hosts.iter_mut().find(|h| {
+            h.host_device_id == record.host_device_id || h.spki_sha256 == record.spki_sha256
+        }) {
+            *existing = record;
+        } else {
+            g.hosts.push(record);
+        }
+        Self::flush_inner(&g)
+    }
+
+    pub fn remove_known_host(&self, host_device_id: &str) -> Result<bool, RemoteError> {
+        let mut g = self
+            .inner
+            .write()
+            .map_err(|_| RemoteError::Io("KnownHostsStore lock poisoned".to_string()))?;
+        let before = g.hosts.len();
+        g.hosts.retain(|h| h.host_device_id != host_device_id);
+        let removed = g.hosts.len() != before;
+        if removed {
+            Self::flush_inner(&g)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn list_known_hosts(&self) -> Vec<KnownHostRecord> {
+        self.inner
+            .read()
+            .map(|g| g.hosts.clone())
+            .unwrap_or_default()
+    }
+
+    fn flush_inner(g: &KnownHostsInner) -> Result<(), RemoteError> {
+        let raw = toml::to_string_pretty(&KnownHostsFile {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            hosts: g.hosts.clone(),
+        })
+        .map_err(|e| RemoteError::Config(format!("Serialize known_hosts.toml failed: {e}")))?;
+        write_regular_file_atomic(&g.dir, "known_hosts.toml", raw.as_bytes(), 0o600, 0o700)
     }
 }
 

@@ -51,6 +51,8 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "banyux-desktop-client"
 version = "0.1.0"
 dependencies = [
+ "banyux-remote-host",
+ "cc",
  "gtk4",
  "libc",
  "pkg-config",
@@ -72,9 +74,11 @@ dependencies = [
  "libc",
  "remote-backends",
  "remote-core",
+ "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -861,9 +865,11 @@ dependencies = [
 name = "remote-backends"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "libc",
  "pkg-config",
  "remote-core",
+ "serde",
  "tokio",
 ]
 

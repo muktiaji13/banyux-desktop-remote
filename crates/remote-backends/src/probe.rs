@@ -4,6 +4,8 @@
 use crate::wayland_portal::probe_wayland_portal_summary;
 use serde::{Deserialize, Serialize};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,7 +55,7 @@ pub fn probe_desktop_session() -> DesktopCapabilities {
         wayland.as_deref(),
         de.as_deref(),
     );
-    caps.lock_state = query_loginctl_lock_state();
+    caps.lock_state = cached_session_lock_state();
     caps
 }
 
@@ -111,11 +113,52 @@ pub fn probe_desktop_session_with_env(
     }
 }
 
-fn query_loginctl_lock_state() -> LockState {
-    let Some(session_id) = std::env::var("XDG_SESSION_ID")
+pub fn cached_session_lock_state() -> LockState {
+    static CACHE: OnceLock<Mutex<Option<(Instant, LockState)>>> = OnceLock::new();
+    let mtx = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = mtx.lock() {
+        if let Some((ts, st)) = *guard {
+            if ts.elapsed() < Duration::from_millis(500) {
+                return st;
+            }
+        }
+    }
+    let fresh = query_loginctl_lock_state();
+    if let Ok(mut guard) = mtx.lock() {
+        *guard = Some((Instant::now(), fresh));
+    }
+    fresh
+}
+
+fn resolve_graphical_session_id() -> Option<String> {
+    if let Some(id) = std::env::var("XDG_SESSION_ID")
         .ok()
         .filter(|s| !s.trim().is_empty())
-    else {
+    {
+        return Some(id);
+    }
+    let uid = unsafe { libc::geteuid() }.to_string();
+    let out = Command::new("loginctl")
+        .args(["list-sessions", "--no-legend"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    for line in txt.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 2 && cols[1] == uid {
+            return Some(cols[0].to_string());
+        }
+    }
+    None
+}
+
+fn query_loginctl_lock_state() -> LockState {
+    let Some(session_id) = resolve_graphical_session_id() else {
         return LockState::Unlocked;
     };
     let Ok(out) = Command::new("loginctl")

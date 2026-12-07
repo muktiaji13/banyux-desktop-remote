@@ -55,7 +55,7 @@ Section: net
 Priority: optional
 Architecture: ${ARCH_DEB}
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, libgtk-4-1, libvte-2.91-gtk4-0, libsecret-1-0, libx11-6, libxext6, libxdamage1, libxfixes3, libxrandr2, libxtst6, libopenh264-7 | libopenh264-6, libturbojpeg0, libzstd1
+Depends: libc6, libgtk-4-1, libvte-2.91-gtk4-0, libsecret-1-0, libsecret-tools, libx11-6, libxext6, libxdamage1, libxfixes3, libxrandr2, libxtst6, libopenh264-7 | libopenh264-6, libturbojpeg0, libzstd1
 Maintainer: Mukutist <banyux-dev@mukutist.my.id>
 Homepage: https://mukutist.my.id
 Description: Lightweight TLS 1.3 mutual-authenticated remote shell and desktop suite
