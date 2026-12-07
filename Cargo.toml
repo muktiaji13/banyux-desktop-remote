@@ -14,6 +14,7 @@ members = [
     ".",
     "crates/remote-core",
     "crates/remote-backends",
+    "crates/remote-android-ffi",
     "apps/host-service",
     "apps/desktop-client",
 ]
@@ -37,6 +38,7 @@ rcgen = "0.13"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
+ruzstd = "0.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -49,6 +51,7 @@ x509-parser = "0.16"
 
 remote-core = { path = "crates/remote-core" }
 remote-backends = { path = "crates/remote-backends" }
+remote-android-ffi = { path = "crates/remote-android-ffi" }
 banyux-remote-host = { path = "apps/host-service" }
 banyux-desktop-client = { path = "apps/desktop-client" }
 
@@ -56,6 +59,7 @@ banyux-desktop-client = { path = "apps/desktop-client" }
 gtk4 = { workspace = true, optional = true }
 remote-core.workspace = true
 remote-backends.workspace = true
+remote-android-ffi.workspace = true
 banyux-remote-host.workspace = true
 banyux-desktop-client.workspace = true
 
