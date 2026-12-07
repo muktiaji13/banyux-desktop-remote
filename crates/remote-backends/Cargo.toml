@@ -1,0 +1,15 @@
+[package]
+name = "remote-backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+libc.workspace = true
+remote-core.workspace = true
+tokio.workspace = true
+
+[build-dependencies]
+pkg-config.workspace = true

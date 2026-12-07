@@ -1,0 +1,73 @@
+[package]
+name = "banyux-desktop-remote"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.78"
+description = "Lightweight, secure Linux remote shell and desktop access suite for BANYUX OS"
+homepage = "https://mukutist.my.id"
+license = "GPL-3.0-or-later"
+authors = ["Mukutist <banyux-dev@mukutist.my.id>"]
+publish = false
+
+[workspace]
+members = [
+    ".",
+    "crates/remote-core",
+    "crates/remote-backends",
+    "apps/host-service",
+    "apps/desktop-client",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.78"
+license = "GPL-3.0-or-later"
+authors = ["Mukutist <banyux-dev@mukutist.my.id>"]
+
+[workspace.dependencies]
+bitflags = "2.6"
+gtk4 = { version = "0.9", features = ["v4_10"] }
+hmac = "0.12"
+libc = "0.2"
+pkg-config = "0.3"
+rcgen = "0.13"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+toml = "0.8"
+x509-parser = "0.16"
+
+remote-core = { path = "crates/remote-core" }
+remote-backends = { path = "crates/remote-backends" }
+banyux-remote-host = { path = "apps/host-service" }
+banyux-desktop-client = { path = "apps/desktop-client" }
+
+[dependencies]
+gtk4 = { workspace = true, optional = true }
+remote-core.workspace = true
+remote-backends.workspace = true
+banyux-remote-host.workspace = true
+banyux-desktop-client.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[features]
+default = []
+gtk-ui = ["dep:gtk4", "banyux-desktop-client/gtk-ui"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

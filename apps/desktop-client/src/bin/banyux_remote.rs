@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Mukutist
+
+use banyux_desktop_client::client_conn::RemoteClientSession;
+use remote_core::fs_safe::ensure_current_process_not_root;
+use remote_core::identity::DeviceIdentity;
+use std::io::Write;
+use std::net::SocketAddr;
+use tokio::io::AsyncReadExt;
+
+struct RawTermiosGuard {
+    fd: libc::c_int,
+    orig: Option<libc::termios>,
+}
+
+impl RawTermiosGuard {
+    fn enter_stdin() -> Self {
+        let fd = libc::STDIN_FILENO;
+        if unsafe { libc::isatty(fd) } != 1 {
+            return Self { fd, orig: None };
+        }
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+            return Self { fd, orig: None };
+        }
+        let mut raw = orig;
+        unsafe {
+            libc::cfmakeraw(&mut raw);
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &raw);
+        }
+        Self {
+            fd,
+            orig: Some(orig),
+        }
+    }
+}
+
+impl Drop for RawTermiosGuard {
+    fn drop(&mut self) {
+        if let Some(orig) = &self.orig {
+            unsafe {
+                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, orig);
+            }
+        }
+    }
+}
+
+fn query_local_tty_size() -> (u16, u16) {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
+        && ws.ws_col > 0
+        && ws.ws_row > 0
+    {
+        (ws.ws_col, ws.ws_row)
+    } else {
+        (80, 24)
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = ensure_current_process_not_root() {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
+    }
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("-h") | Some("--help") => {
+            println!(
+                "BANYUX Desktop Remote CLI (banyux-remote v{})\n\
+                 Usage:\n  \
+                   banyux-remote --version\n  \
+                   banyux-remote keygen\n  \
+                   banyux-remote ping <HOST_IP:PORT> <HOST_SPKI_SHA256>\n  \
+                   banyux-remote shell <HOST_IP:PORT> <HOST_SPKI_SHA256>",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        Some("-V") | Some("--version") => {
+            println!("banyux-remote {}", env!("CARGO_PKG_VERSION"));
+        }
+        Some("keygen") => match DeviceIdentity::generate() {
+            Ok(id) => {
+                println!("device_id={}", id.device_id());
+                println!("spki_sha256={}", id.spki_sha256_hex());
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Some(sub @ ("ping" | "shell")) => {
+            let Some(addr_s) = args.get(1) else {
+                eprintln!("Error: '{sub}' requires <HOST_IP:PORT> <HOST_SPKI_SHA256>");
+                std::process::exit(2);
+            };
+            let Some(host_spki) = args.get(2) else {
+                eprintln!("Error: '{sub}' requires <HOST_IP:PORT> <HOST_SPKI_SHA256>");
+                std::process::exit(2);
+            };
+            let addr: SocketAddr = match addr_s.parse() {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("Error parsing address '{addr_s}': {e}");
+                    std::process::exit(2);
+                }
+            };
+            let client_id = match DeviceIdentity::generate() {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("Error generating client identity: {e}");
+                    std::process::exit(1);
+                }
+            };
+            let sess = match RemoteClientSession::connect_pinned(addr, &client_id, host_spki).await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("Connection failed: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if sub == "ping" {
+                match sess.ping_rtt().await {
+                    Ok(rtt) => {
+                        println!(
+                            "Connected over TLS 1.3 mTLS | RTT: {:.2} ms",
+                            rtt.as_secs_f64() * 1000.0
+                        );
+                        sess.close().await;
+                    }
+                    Err(e) => {
+                        eprintln!("Ping failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                let (cols, rows) = query_local_tty_size();
+                let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
+                let mut shell = match sess.open_shell(cols, rows, &term).await {
+                    Ok(sh) => sh,
+                    Err(e) => {
+                        eprintln!("Failed opening remote shell: {e}");
+                        std::process::exit(1);
+                    }
+                };
+                let _raw_guard = RawTermiosGuard::enter_stdin();
+                let mut stdin = tokio::io::stdin();
+                let mut in_buf = [0u8; 4096];
+                loop {
+                    tokio::select! {
+                        out_opt = shell.next_output() => {
+                            match out_opt {
+                                Some(bytes) => {
+                                    let mut stdout = std::io::stdout().lock();
+                                    let _ = stdout.write_all(&bytes);
+                                    let _ = stdout.flush();
+                                }
+                                None => break,
+                            }
+                        }
+                        rd_res = stdin.read(&mut in_buf) => {
+                            match rd_res {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if shell.write_input(&in_buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                drop(_raw_guard);
+                drop(shell);
+                sess.close().await;
+            }
+        }
+        Some(other) => {
+            eprintln!("Unknown subcommand '{other}'. Run 'banyux-remote --help'.");
+            std::process::exit(2);
+        }
+    }
+}
