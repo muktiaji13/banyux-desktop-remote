@@ -7,6 +7,7 @@ use remote_core::config::{ConfigStore, TrustedDeviceRecord};
 use remote_core::error::RemoteError;
 use remote_core::fs_safe::{ensure_current_process_not_root, sanitize_text};
 use remote_core::identity::{extract_and_verify_cert_spki_hex, DeviceIdentity};
+use remote_core::network::validate_bind_addrs;
 use remote_core::pairing::{
     decode_hex_32, PairWireRequest, PairWireResponse, PairingManager, PairingTicket,
     PAIRING_EXPORTER_LABEL,
@@ -179,6 +180,16 @@ impl HostServer {
         Self::bind_addr(addr, host_identity, trusted).await
     }
 
+    pub async fn bind_validated(
+        addr: SocketAddr,
+        allow_all_interfaces: bool,
+        host_identity: DeviceIdentity,
+        trusted: TrustedPeerSet,
+    ) -> Result<Self, RemoteError> {
+        validate_bind_addrs(&[addr], allow_all_interfaces)?;
+        Self::bind_addr(addr, host_identity, trusted).await
+    }
+
     pub async fn bind_addr(
         addr: SocketAddr,
         host_identity: DeviceIdentity,
@@ -215,6 +226,7 @@ impl HostServer {
         audit: SecurityAuditLog,
     ) -> Result<Self, RemoteError> {
         ensure_current_process_not_root()?;
+        validate_bind_addrs(&[addr], store.host_config().allow_all_interfaces)?;
         let trusted = TrustedPeerSet::new();
         store.sync_trusted_peer_set(&trusted);
         let server_cfg = build_mtls_server_config(&host_identity, trusted.clone(), true)?;

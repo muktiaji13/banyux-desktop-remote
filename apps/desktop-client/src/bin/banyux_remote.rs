@@ -5,6 +5,7 @@ use banyux_desktop_client::client_conn::RemoteClientSession;
 use remote_core::config::ConfigStore;
 use remote_core::fs_safe::ensure_current_process_not_root;
 use remote_core::identity::IdentityStore;
+use remote_core::network::discover_network_interfaces;
 use std::io::Write;
 use std::net::SocketAddr;
 use tokio::io::AsyncReadExt;
@@ -72,12 +73,34 @@ async fn main() {
                 "BANYUX Desktop Remote CLI (banyux-remote v{})\n\
                  Usage:\n  \
                    banyux-remote --version\n  \
+                   banyux-remote doctor\n  \
                    banyux-remote identity\n  \
                    banyux-remote pair <HOST_IP:PORT> <PAIRING_CODE> [CLIENT_NAME]\n  \
                    banyux-remote ping <HOST_IP:PORT> <HOST_SPKI_SHA256>\n  \
                    banyux-remote shell <HOST_IP:PORT> <HOST_SPKI_SHA256>",
                 env!("CARGO_PKG_VERSION")
             );
+        }
+        Some("doctor") | Some("interfaces") => {
+            println!("BANYUX Desktop Remote — Network & Environment Diagnostics");
+            match discover_network_interfaces() {
+                Ok(ifaces) => {
+                    for iface in ifaces {
+                        let ips: Vec<String> =
+                            iface.addrs.iter().map(ToString::to_string).collect();
+                        println!(
+                            "  [{:<11}] {:<12} -> {}",
+                            iface.kind.label(),
+                            iface.name,
+                            ips.join(", ")
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error discovering interfaces: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         Some("-V") | Some("--version") => {
             println!("banyux-remote {}", env!("CARGO_PKG_VERSION"));

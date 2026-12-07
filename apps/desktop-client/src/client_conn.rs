@@ -4,6 +4,7 @@
 use remote_core::error::RemoteError;
 use remote_core::fs_safe::ensure_current_process_not_root;
 use remote_core::identity::{extract_and_verify_cert_spki_hex, DeviceIdentity};
+use remote_core::network::{ConnectionProfile, DialDiagnostics, EndpointAttempt};
 use remote_core::pairing::{
     compute_pairing_hmac, derive_sas_6char, encode_hex_32, PairWireRequest, PairWireResponse,
     PAIRING_EXPORTER_LABEL,
@@ -355,6 +356,66 @@ impl RemoteClientSession {
             next_stream_id: AtomicU16::new(1),
             next_nonce: AtomicU64::new(1),
         })
+    }
+
+    pub async fn connect_profile(
+        profile: &ConnectionProfile,
+        client_identity: &DeviceIdentity,
+    ) -> Result<(Self, DialDiagnostics), RemoteError> {
+        if profile.endpoints.is_empty() {
+            return Err(RemoteError::Config(
+                "Connection profile contains no endpoints".to_string(),
+            ));
+        }
+        let mut diag = DialDiagnostics::default();
+        let timeout_dur = profile.per_attempt_timeout.max(Duration::from_millis(100));
+        let mut last_err: Option<RemoteError> = None;
+
+        for &ep in &profile.endpoints {
+            let t0 = Instant::now();
+            let attempt = tokio::time::timeout(
+                timeout_dur,
+                Self::connect_pinned(ep, client_identity, &profile.host_spki_sha256),
+            )
+            .await;
+
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            match attempt {
+                Ok(Ok(sess)) => {
+                    diag.connected_endpoint = Some(ep);
+                    diag.attempts.push(EndpointAttempt {
+                        endpoint: ep,
+                        succeeded: true,
+                        elapsed_ms,
+                        error: None,
+                    });
+                    return Ok((sess, diag));
+                }
+                Ok(Err(err)) => {
+                    diag.attempts.push(EndpointAttempt {
+                        endpoint: ep,
+                        succeeded: false,
+                        elapsed_ms,
+                        error: Some(err.to_string()),
+                    });
+                    last_err = Some(err);
+                }
+                Err(_) => {
+                    let msg = format!("Timed out after {} ms", timeout_dur.as_millis());
+                    diag.attempts.push(EndpointAttempt {
+                        endpoint: ep,
+                        succeeded: false,
+                        elapsed_ms,
+                        error: Some(msg.clone()),
+                    });
+                    last_err = Some(RemoteError::Io(msg));
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            RemoteError::Io("All endpoints in connection profile failed".to_string())
+        }))
     }
 
     pub fn host_device_id(&self) -> &str {

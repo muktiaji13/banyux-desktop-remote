@@ -6,6 +6,7 @@ pub mod config;
 pub mod error;
 pub mod fs_safe;
 pub mod identity;
+pub mod network;
 pub mod pairing;
 pub mod permissions;
 pub mod protocol;
