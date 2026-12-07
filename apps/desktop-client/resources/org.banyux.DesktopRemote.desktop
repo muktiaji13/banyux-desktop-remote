@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BANYUX Desktop Remote
+GenericName=Remote Shell & Desktop Access
+Comment=Lightweight TLS 1.3 mutual-authenticated remote shell, desktop viewer, and file transfer
+Exec=banyux-remote-gtk
+Icon=org.banyux.DesktopRemote
+Terminal=false
+Categories=Network;RemoteAccess;System;GTK;
+Keywords=remote;desktop;shell;terminal;ssh;vpn;wireguard;tailscale;banyux;
+StartupNotify=true
+StartupWMClass=org.banyux.DesktopRemote

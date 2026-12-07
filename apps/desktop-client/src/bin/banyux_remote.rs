@@ -7,10 +7,9 @@ use remote_core::fs_safe::ensure_current_process_not_root;
 use remote_core::identity::IdentityStore;
 use remote_core::network::discover_network_interfaces;
 use remote_core::transfer::OverwritePolicy;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use tokio::io::AsyncReadExt;
 
 struct RawTermiosGuard {
     fd: libc::c_int,
@@ -280,8 +279,21 @@ async fn main() {
                     }
                 };
                 let _raw_guard = RawTermiosGuard::enter_stdin();
-                let mut stdin = tokio::io::stdin();
-                let mut in_buf = [0u8; 4096];
+                let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+                std::thread::spawn(move || {
+                    let mut stdin = std::io::stdin();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if in_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
                 loop {
                     tokio::select! {
                         out_opt = shell.next_output() => {
@@ -294,11 +306,11 @@ async fn main() {
                                 None => break,
                             }
                         }
-                        rd_res = stdin.read(&mut in_buf) => {
-                            match rd_res {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => {
-                                    if shell.write_input(&in_buf[..n]).await.is_err() {
+                        in_opt = in_rx.recv() => {
+                            match in_opt {
+                                None => break,
+                                Some(chunk) => {
+                                    if shell.write_input(&chunk).await.is_err() {
                                         break;
                                     }
                                 }

@@ -1,0 +1,19 @@
+[Unit]
+Description=BANYUX Desktop Remote Host Service (User Session)
+Documentation=https://mukutist.my.id
+After=network-online.target graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/banyux-remote-host serve
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=default.target
