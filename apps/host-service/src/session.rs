@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+use crate::server::{DesktopLeaseGuard, DesktopLeaseManager};
+use remote_backends::capture::{
+    open_capture_backend_for_caps, AdaptiveStreamGovernor, DamageRect, DesktopCaptureBackend,
+};
+use remote_backends::codec::{create_encoder, CodecKind, FrameEncoder};
+use remote_backends::probe::{probe_desktop_session, LockState};
 use remote_backends::pty::PtySession;
 use remote_core::config::HostConfig;
 use remote_core::error::RemoteError;
 use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::{
-    pty_msg, read_frame, spawn_priority_writer, Channel, ControlMessage, PriorityWriterHandle,
+    pty_msg, read_frame, spawn_priority_writer, video_msg, Channel, ControlMessage,
+    DesktopStreamErrorWire, DesktopStreamStartWire, DesktopStreamStartedWire, PriorityWriterHandle,
     PtyOpenRequest, PtyOpenedResponse, RawFrame,
 };
 use remote_core::transfer::{
@@ -18,6 +25,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -25,6 +33,7 @@ use tokio::task::JoinHandle;
 #[derive(Clone)]
 pub struct SessionControlHandle {
     pub device_id: String,
+    pub device_name: String,
     permissions_bits: Arc<AtomicU32>,
     revoked: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
@@ -33,13 +42,20 @@ pub struct SessionControlHandle {
 
 impl SessionControlHandle {
     pub fn new(device_id: String, permissions_bits: Arc<AtomicU32>, notify: Arc<Notify>) -> Self {
+        let device_name = device_id.clone();
         Self {
             device_id,
+            device_name,
             permissions_bits,
             revoked: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
             notify,
         }
+    }
+
+    pub fn with_device_name(mut self, device_name: String) -> Self {
+        self.device_name = device_name;
+        self
     }
 
     pub fn permissions(&self) -> PermissionsMask {
@@ -81,11 +97,44 @@ impl Drop for ActivePtyEntry {
     }
 }
 
+struct ActiveDesktopStreamEntry {
+    stop_flag: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+    _worker: JoinHandle<()>,
+}
+
+impl Drop for ActiveDesktopStreamEntry {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
+    }
+}
+
 pub async fn handle_authenticated_session<S>(
     stream: S,
     host_device_id: String,
     host_cfg: HostConfig,
     control: SessionControlHandle,
+) -> Result<(), RemoteError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    handle_authenticated_session_with_leases(
+        stream,
+        host_device_id,
+        host_cfg,
+        control,
+        DesktopLeaseManager::new(),
+    )
+    .await
+}
+
+pub async fn handle_authenticated_session_with_leases<S>(
+    stream: S,
+    host_device_id: String,
+    host_cfg: HostConfig,
+    control: SessionControlHandle,
+    desktop_leases: DesktopLeaseManager,
 ) -> Result<(), RemoteError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -103,6 +152,7 @@ where
 
     let mut ptys: HashMap<u16, ActivePtyEntry> = HashMap::new();
     let mut uploads: HashMap<u16, ActiveUploadSink> = HashMap::new();
+    let mut desktop_streams: HashMap<u16, ActiveDesktopStreamEntry> = HashMap::new();
     let mut sandbox_lazy: Option<TransferSandbox> = None;
 
     loop {
@@ -134,6 +184,9 @@ where
                     }
                     if !cur_perms.contains(PermissionsMask::FILE_WRITE) {
                         uploads.clear();
+                    }
+                    if !cur_perms.contains(PermissionsMask::DESKTOP_VIEW) {
+                        desktop_streams.clear();
                     }
                     let _ = writer
                         .send_p0(RawFrame::control_json(&ControlMessage::PermissionsUpdated {
@@ -208,6 +261,17 @@ where
                             .await?;
                         }
                     }
+                    Channel::DesktopVideo => {
+                        handle_desktop_video_frame(
+                            frame,
+                            &control,
+                            &host_cfg,
+                            &desktop_leases,
+                            &writer,
+                            &mut desktop_streams,
+                        )
+                        .await?;
+                    }
                     _ => {
                         let err_frame = RawFrame::control_json(&ControlMessage::Error {
                             code: "unsupported_channel".to_string(),
@@ -220,11 +284,323 @@ where
         }
     }
 
+    desktop_streams.clear();
     uploads.clear();
     ptys.clear();
     drop(writer);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(100), writer_task).await;
     Ok(())
+}
+
+async fn send_video_error(
+    writer: &PriorityWriterHandle,
+    stream_id: u16,
+    err: &RemoteError,
+) -> Result<(), RemoteError> {
+    let kind = match err {
+        RemoteError::PermissionDenied(_) => "permission_denied",
+        RemoteError::UnsupportedBackend(_) => "unsupported_backend",
+        RemoteError::SessionBusy(_) => "session_busy",
+        RemoteError::SessionLocked(_) => "session_locked",
+        _ => "error",
+    };
+    let payload = serde_json::to_vec(&DesktopStreamErrorWire {
+        kind: kind.to_string(),
+        message: err.to_string(),
+    })?;
+    writer
+        .send_p0(RawFrame {
+            channel: Channel::DesktopVideo,
+            msg_type: video_msg::ERROR,
+            stream_id,
+            payload,
+        })
+        .await
+}
+
+async fn handle_desktop_video_frame(
+    frame: RawFrame,
+    control: &SessionControlHandle,
+    host_cfg: &HostConfig,
+    desktop_leases: &DesktopLeaseManager,
+    writer: &PriorityWriterHandle,
+    desktop_streams: &mut HashMap<u16, ActiveDesktopStreamEntry>,
+) -> Result<(), RemoteError> {
+    let sid = frame.stream_id;
+    match frame.msg_type {
+        video_msg::START => {
+            if !control
+                .permissions()
+                .contains(PermissionsMask::DESKTOP_VIEW)
+            {
+                return send_video_error(
+                    writer,
+                    sid,
+                    &RemoteError::PermissionDenied(
+                        "Remote Desktop View permission is not granted".to_string(),
+                    ),
+                )
+                .await;
+            }
+
+            let req: DesktopStreamStartWire = serde_json::from_slice(&frame.payload)?;
+            let codec = match CodecKind::from_u8(req.codec_id) {
+                Ok(c) => c,
+                Err(e) => return send_video_error(writer, sid, &e).await,
+            };
+
+            let caps = probe_desktop_session();
+            match caps.lock_state {
+                LockState::LockedOnSeparateGreeterVt => {
+                    return send_video_error(
+                        writer,
+                        sid,
+                        &RemoteError::SessionLocked(
+                            "Host desktop is inactive on a separate display-manager greeter VT"
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+                }
+                LockState::LockedSameVt if !host_cfg.allow_desktop_when_locked => {
+                    return send_video_error(
+                        writer,
+                        sid,
+                        &RemoteError::SessionLocked(
+                            "Host desktop is locked and allow_desktop_when_locked is disabled"
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+
+            // Replace any earlier stream on this connection before acquiring/preempting lease
+            desktop_streams.clear();
+
+            let lease = match desktop_leases
+                .acquire_or_preempt_same_device(&control.device_id, &control.device_name)
+            {
+                Ok(l) => l,
+                Err(e) => return send_video_error(writer, sid, &e).await,
+            };
+
+            let governor = AdaptiveStreamGovernor::new(req.target_fps, req.scale_percent);
+            let scale_pct = governor.scale_percent();
+
+            let open_res = tokio::task::spawn_blocking(move || {
+                let capture = open_capture_backend_for_caps(&caps)?;
+                let (raw_w, raw_h) = capture.dimensions();
+                let (enc_w, enc_h) = scaled_dimensions(raw_w, raw_h, scale_pct);
+                let encoder = create_encoder(codec, enc_w, enc_h, 78)?;
+                Ok::<_, RemoteError>((capture, encoder, enc_w, enc_h))
+            })
+            .await
+            .map_err(|e| RemoteError::Io(format!("Desktop capture init task failed: {e}")))?;
+
+            let (capture, encoder, enc_w, enc_h) = match open_res {
+                Ok(t) => t,
+                Err(err) => {
+                    drop(lease);
+                    return send_video_error(writer, sid, &err).await;
+                }
+            };
+
+            let started_payload = serde_json::to_vec(&DesktopStreamStartedWire {
+                width: enc_w,
+                height: enc_h,
+                codec_id: codec as u8,
+            })?;
+            writer
+                .send_p0(RawFrame {
+                    channel: Channel::DesktopVideo,
+                    msg_type: video_msg::STARTED,
+                    stream_id: sid,
+                    payload: started_payload,
+                })
+                .await?;
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_notify = Arc::new(Notify::new());
+            let worker = spawn_desktop_capture_worker(
+                sid,
+                capture,
+                encoder,
+                governor,
+                lease,
+                control.clone(),
+                writer.clone(),
+                Arc::clone(&stop_flag),
+                Arc::clone(&stop_notify),
+            );
+            desktop_streams.insert(
+                sid,
+                ActiveDesktopStreamEntry {
+                    stop_flag,
+                    stop_notify,
+                    _worker: worker,
+                },
+            );
+        }
+        video_msg::STOP => {
+            desktop_streams.remove(&sid);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_desktop_capture_worker(
+    stream_id: u16,
+    mut capture: Box<dyn DesktopCaptureBackend>,
+    mut encoder: Box<dyn FrameEncoder>,
+    mut governor: AdaptiveStreamGovernor,
+    lease: DesktopLeaseGuard,
+    control: SessionControlHandle,
+    writer: PriorityWriterHandle,
+    stop_flag: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+) -> JoinHandle<()> {
+    let rt_handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let preempt_notify = lease.preempt_notify();
+        let mut first_frame = true;
+        let mut scaled_buf: Vec<u8> = Vec::new();
+
+        while !stop_flag.load(Ordering::SeqCst)
+            && !lease.is_preempted()
+            && !control.is_revoked()
+            && !control.is_closed()
+            && control
+                .permissions()
+                .contains(PermissionsMask::DESKTOP_VIEW)
+        {
+            let cycle_t0 = Instant::now();
+            match capture.capture_next_dirty() {
+                Ok(Some(captured)) => {
+                    let scale_pct = governor.scale_percent();
+                    let (enc_w, enc_h, rgba_ref, rects) = if scale_pct == 100 {
+                        (
+                            captured.width,
+                            captured.height,
+                            captured.rgba.as_slice(),
+                            captured.damage_rects,
+                        )
+                    } else {
+                        let (sw, sh) = scale_rgba_into(
+                            &captured.rgba,
+                            captured.width,
+                            captured.height,
+                            scale_pct,
+                            &mut scaled_buf,
+                        );
+                        let scaled_rects =
+                            scale_damage_rects(&captured.damage_rects, sw, sh, scale_pct);
+                        (sw, sh, scaled_buf.as_slice(), scaled_rects)
+                    };
+
+                    let force_kf = first_frame || captured.is_full_frame;
+                    match encoder.encode_rgba(rgba_ref, enc_w, enc_h, &rects, force_kf) {
+                        Ok(pkt) => {
+                            first_frame = false;
+                            let wire_bytes = pkt.to_wire_bytes();
+                            let accepted_clean = writer.send_video_p1_droppable(RawFrame {
+                                channel: Channel::DesktopVideo,
+                                msg_type: video_msg::FRAME,
+                                stream_id,
+                                payload: wire_bytes,
+                            });
+                            governor.observe_encode_cycle(cycle_t0, !accepted_clean);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                Ok(None) => {
+                    // Static desktop: 0 bytes encoded, 0 bytes sent!
+                }
+                Err(_) => break,
+            }
+
+            let wait_dur = governor.frame_interval();
+            let should_stop = rt_handle.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = stop_notify.notified() => true,
+                    _ = preempt_notify.notified() => true,
+                    _ = tokio::time::sleep(wait_dur) => false,
+                }
+            });
+            if should_stop {
+                break;
+            }
+        }
+        // Explicit deterministic drop order: capture (XShm) -> encoder (OpenH264/TJ) -> lease
+        drop(capture);
+        drop(encoder);
+        drop(lease);
+    })
+}
+
+fn scaled_dimensions(w: u32, h: u32, scale_pct: u8) -> (u32, u32) {
+    if scale_pct >= 100 {
+        return (w, h);
+    }
+    let sw = ((w * u32::from(scale_pct)) / 100).max(2) & !1;
+    let sh = ((h * u32::from(scale_pct)) / 100).max(2) & !1;
+    (sw, sh)
+}
+
+fn scale_rgba_into(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    scale_pct: u8,
+    dst: &mut Vec<u8>,
+) -> (u32, u32) {
+    let (dst_w, dst_h) = scaled_dimensions(src_w, src_h, scale_pct);
+    let needed = (dst_w * dst_h * 4) as usize;
+    if dst.len() != needed {
+        dst.resize(needed, 0);
+    }
+    for dy in 0..dst_h {
+        let sy = ((dy * src_h) / dst_h).min(src_h.saturating_sub(1));
+        for dx in 0..dst_w {
+            let sx = ((dx * src_w) / dst_w).min(src_w.saturating_sub(1));
+            let s_off = ((sy * src_w + sx) * 4) as usize;
+            let d_off = ((dy * dst_w + dx) * 4) as usize;
+            dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+        }
+    }
+    (dst_w, dst_h)
+}
+
+fn scale_damage_rects(
+    rects: &[DamageRect],
+    dst_w: u32,
+    dst_h: u32,
+    scale_pct: u8,
+) -> Vec<DamageRect> {
+    rects
+        .iter()
+        .map(|r| {
+            let sx =
+                ((u32::from(r.x) * u32::from(scale_pct)) / 100).min(dst_w.saturating_sub(1)) as u16;
+            let sy =
+                ((u32::from(r.y) * u32::from(scale_pct)) / 100).min(dst_h.saturating_sub(1)) as u16;
+            let sw = (((u32::from(r.width) * u32::from(scale_pct)).div_ceil(100)) + 2)
+                .clamp(1, dst_w.saturating_sub(u32::from(sx))) as u16;
+            let sh = (((u32::from(r.height) * u32::from(scale_pct)).div_ceil(100)) + 2)
+                .clamp(1, dst_h.saturating_sub(u32::from(sy))) as u16;
+            DamageRect {
+                x: sx,
+                y: sy,
+                width: sw,
+                height: sh,
+            }
+        })
+        .collect()
 }
 
 async fn send_xfer_error(

@@ -102,6 +102,34 @@ pub mod pty_msg {
     pub const CLOSE: u8 = 0x06;
 }
 
+pub mod video_msg {
+    pub const START: u8 = 0x01;
+    pub const STARTED: u8 = 0x02;
+    pub const FRAME: u8 = 0x03;
+    pub const STOP: u8 = 0x04;
+    pub const ERROR: u8 = 0x05;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopStreamStartWire {
+    pub codec_id: u8,
+    pub target_fps: u8,
+    pub scale_percent: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopStreamStartedWire {
+    pub width: u32,
+    pub height: u32,
+    pub codec_id: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopStreamErrorWire {
+    pub kind: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PtyOpenRequest {
     pub cols: u16,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
-use crate::session::{handle_authenticated_session, SessionControlHandle};
+use crate::session::{handle_authenticated_session_with_leases, SessionControlHandle};
 use remote_core::audit::SecurityAuditLog;
 use remote_core::config::{ConfigStore, TrustedDeviceRecord};
 use remote_core::error::RemoteError;
@@ -16,12 +16,99 @@ use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::{read_frame, write_frame, Channel, RawFrame};
 use remote_core::transport::{build_mtls_server_config, TrustedPeerSet, ALPN_PAIR, ALPN_SESSION};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio_rustls::{server::TlsStream, TlsAcceptor};
+
+struct ActiveLeaseEntry {
+    lease_id: u64,
+    device_id: String,
+    device_name: String,
+    preempted: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+#[derive(Clone, Default)]
+pub struct DesktopLeaseManager {
+    next_id: Arc<AtomicU64>,
+    active: Arc<Mutex<Option<ActiveLeaseEntry>>>,
+}
+
+pub struct DesktopLeaseGuard {
+    lease_id: u64,
+    preempted: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    active: Arc<Mutex<Option<ActiveLeaseEntry>>>,
+}
+
+impl DesktopLeaseGuard {
+    pub fn is_preempted(&self) -> bool {
+        self.preempted.load(Ordering::SeqCst)
+    }
+
+    pub fn preempt_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
+    }
+}
+
+impl Drop for DesktopLeaseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.active.lock() {
+            if g.as_ref().map(|e| e.lease_id) == Some(self.lease_id) {
+                *g = None;
+            }
+        }
+    }
+}
+
+impl DesktopLeaseManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn acquire_or_preempt_same_device(
+        &self,
+        device_id: &str,
+        device_name: &str,
+    ) -> Result<DesktopLeaseGuard, RemoteError> {
+        let mut g = self
+            .active
+            .lock()
+            .map_err(|_| RemoteError::Io("DesktopLeaseManager lock poisoned".to_string()))?;
+
+        if let Some(existing) = g.as_ref() {
+            if existing.device_id != device_id {
+                return Err(RemoteError::SessionBusy(format!(
+                    "Desktop Mode is currently in use by '{}'",
+                    existing.device_name
+                )));
+            }
+            existing.preempted.store(true, Ordering::SeqCst);
+            existing.notify.notify_waiters();
+        }
+
+        let lease_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let preempted = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        *g = Some(ActiveLeaseEntry {
+            lease_id,
+            device_id: device_id.to_string(),
+            device_name: device_name.to_string(),
+            preempted: Arc::clone(&preempted),
+            notify: Arc::clone(&notify),
+        });
+
+        Ok(DesktopLeaseGuard {
+            lease_id,
+            preempted,
+            notify,
+            active: Arc::clone(&self.active),
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PendingPairApproval {
@@ -54,6 +141,7 @@ struct SharedHostState {
     pairing_mgr: Mutex<PairingManager>,
     approver: Mutex<Option<PairingApproverFn>>,
     live_sessions: Mutex<Vec<SessionControlHandle>>,
+    desktop_leases: DesktopLeaseManager,
 }
 
 #[derive(Clone)]
@@ -210,6 +298,7 @@ impl HostServer {
             pairing_mgr: Mutex::new(PairingManager::new()),
             approver: Mutex::new(None),
             live_sessions: Mutex::new(Vec::new()),
+            desktop_leases: DesktopLeaseManager::new(),
         });
         Ok(Self {
             listener,
@@ -243,6 +332,7 @@ impl HostServer {
             pairing_mgr: Mutex::new(PairingManager::new()),
             approver: Mutex::new(None),
             live_sessions: Mutex::new(Vec::new()),
+            desktop_leases: DesktopLeaseManager::new(),
         });
         Ok(Self {
             listener,
@@ -309,20 +399,27 @@ impl HostServer {
                             return;
                         }
 
-                        let (client_device_id, perms) = if let Some(store) = &shared.store {
+                        let (client_device_id, client_name, perms) = if let Some(store) =
+                            &shared.store
+                        {
                             let Some((rec, mask)) = store.lookup_active_by_spki(&peer_spki) else {
                                 return;
                             };
-                            (rec.device_id, mask)
+                            (rec.device_id, rec.name, mask)
                         } else {
-                            (format!("bdr-{}", &peer_spki[..16]), PermissionsMask::SHELL)
+                            (
+                                format!("bdr-{}", &peer_spki[..16]),
+                                "DirectPeer".to_string(),
+                                PermissionsMask::SHELL,
+                            )
                         };
 
                         let ctrl_handle = SessionControlHandle::new(
                             client_device_id.clone(),
                             Arc::new(AtomicU32::new(perms.bits())),
                             Arc::new(Notify::new()),
-                        );
+                        )
+                        .with_device_name(client_name);
                         if let Ok(mut g) = shared.live_sessions.lock() {
                             g.retain(|s| !s.is_closed());
                             g.push(ctrl_handle.clone());
@@ -342,11 +439,12 @@ impl HostServer {
                             .map(ConfigStore::host_config)
                             .unwrap_or_default();
 
-                        let _ = handle_authenticated_session(
+                        let _ = handle_authenticated_session_with_leases(
                             tls_stream,
                             shared.host_device_id.clone(),
                             host_cfg,
                             ctrl_handle.clone(),
+                            shared.desktop_leases.clone(),
                         )
                         .await;
                         ctrl_handle.mark_closed();

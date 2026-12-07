@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+use remote_backends::codec::{
+    create_decoder, CodecKind, DecodedRgbaFrame, EncodedVideoPacket, FrameDecoder,
+};
 use remote_core::error::RemoteError;
 use remote_core::fs_safe::ensure_current_process_not_root;
 use remote_core::identity::{extract_and_verify_cert_spki_hex, DeviceIdentity};
@@ -11,8 +14,9 @@ use remote_core::pairing::{
 };
 use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::{
-    pty_msg, read_frame, spawn_priority_writer, write_frame, Channel, ControlMessage,
-    PriorityWriterHandle, PtyOpenRequest, PtyOpenedResponse, RawFrame,
+    pty_msg, read_frame, spawn_priority_writer, video_msg, write_frame, Channel, ControlMessage,
+    DesktopStreamErrorWire, DesktopStreamStartWire, DesktopStreamStartedWire, PriorityWriterHandle,
+    PtyOpenRequest, PtyOpenedResponse, RawFrame,
 };
 use remote_core::transfer::{
     compute_bytes_sha256_hex, xfer_msg, DownloadMetaWire, DownloadReqWire, OverwritePolicy,
@@ -32,6 +36,7 @@ use tokio_rustls::TlsConnector;
 
 type ShellRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
 type XferRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
+type VideoRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
 type PongWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
 type ProbeWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<(), RemoteError>>>>>;
 
@@ -119,6 +124,69 @@ impl Drop for RemoteShellHandle {
     }
 }
 
+pub struct RemoteDesktopStreamHandle {
+    stream_id: u16,
+    width: u32,
+    height: u32,
+    codec: CodecKind,
+    decoder: Box<dyn FrameDecoder>,
+    writer: PriorityWriterHandle,
+    rx: mpsc::UnboundedReceiver<RawFrame>,
+    routes: VideoRouteMap,
+}
+
+impl RemoteDesktopStreamHandle {
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn codec(&self) -> CodecKind {
+        self.codec
+    }
+
+    pub async fn next_frame(&mut self) -> Option<DecodedRgbaFrame> {
+        while let Some(frame) = self.rx.recv().await {
+            match frame.msg_type {
+                video_msg::FRAME => {
+                    let Ok(pkt) = EncodedVideoPacket::from_wire_bytes(&frame.payload) else {
+                        continue;
+                    };
+                    if let Ok(decoded) = self.decoder.decode_packet(&pkt) {
+                        self.width = decoded.width;
+                        self.height = decoded.height;
+                        return Some(decoded);
+                    }
+                }
+                video_msg::ERROR | video_msg::STOP => return None,
+                _ => continue,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for RemoteDesktopStreamHandle {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.routes.lock() {
+            guard.remove(&self.stream_id);
+        }
+        let writer = self.writer.clone();
+        let sid = self.stream_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = writer
+                    .send_p0(RawFrame {
+                        channel: Channel::DesktopVideo,
+                        msg_type: video_msg::STOP,
+                        stream_id: sid,
+                        payload: Vec::new(),
+                    })
+                    .await;
+            });
+        }
+    }
+}
+
 pub struct RemoteClientSession {
     host_device_id: String,
     permissions_bits: Arc<AtomicU32>,
@@ -129,6 +197,7 @@ pub struct RemoteClientSession {
     probe_waiters: ProbeWaiterMap,
     shell_routes: ShellRouteMap,
     xfer_routes: XferRouteMap,
+    video_routes: VideoRouteMap,
     next_stream_id: AtomicU16,
     next_nonce: AtomicU64,
 }
@@ -285,12 +354,14 @@ impl RemoteClientSession {
         let probe_waiters: ProbeWaiterMap = Arc::new(Mutex::new(HashMap::new()));
         let shell_routes: ShellRouteMap = Arc::new(Mutex::new(HashMap::new()));
         let xfer_routes: XferRouteMap = Arc::new(Mutex::new(HashMap::new()));
+        let video_routes: VideoRouteMap = Arc::new(Mutex::new(HashMap::new()));
 
         let perms_rd = Arc::clone(&permissions_bits);
         let pong_map_rd = Arc::clone(&pong_waiters);
         let probe_map_rd = Arc::clone(&probe_waiters);
         let shell_map_rd = Arc::clone(&shell_routes);
         let xfer_map_rd = Arc::clone(&xfer_routes);
+        let video_map_rd = Arc::clone(&video_routes);
         let reader_task = tokio::spawn(async move {
             while let Ok(Some(frame)) = read_frame(&mut rd).await {
                 match frame.channel {
@@ -327,6 +398,13 @@ impl RemoteClientSession {
                                 permissions_bits: new_bits,
                             } => {
                                 perms_rd.store(new_bits, Ordering::SeqCst);
+                                if !PermissionsMask::from_bits_truncate(new_bits)
+                                    .contains(PermissionsMask::DESKTOP_VIEW)
+                                {
+                                    if let Ok(mut g) = video_map_rd.lock() {
+                                        g.clear();
+                                    }
+                                }
                             }
                             ControlMessage::Revoked { .. } => {
                                 break;
@@ -352,14 +430,25 @@ impl RemoteClientSession {
                             let _ = tx.send(frame);
                         }
                     }
+                    Channel::DesktopVideo => {
+                        let sender = video_map_rd
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get(&frame.stream_id).cloned());
+                        if let Some(tx) = sender {
+                            let _ = tx.send(frame);
+                        }
+                    }
                     _ => {}
                 }
             }
-            // Connection closed or revoked: clear all routes so open_shell/next_output immediately wake with None!
             if let Ok(mut g) = shell_map_rd.lock() {
                 g.clear();
             }
             if let Ok(mut g) = xfer_map_rd.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = video_map_rd.lock() {
                 g.clear();
             }
         });
@@ -374,6 +463,7 @@ impl RemoteClientSession {
             probe_waiters,
             shell_routes,
             xfer_routes,
+            video_routes,
             next_stream_id: AtomicU16::new(1),
             next_nonce: AtomicU64::new(1),
         })
@@ -475,6 +565,91 @@ impl RemoteClientSession {
             .map_err(|_| RemoteError::Io("Ping timed out".to_string()))?
             .map_err(|_| RemoteError::Io("Connection closed during ping".to_string()))?;
         Ok(t0.elapsed())
+    }
+
+    pub async fn open_desktop_stream(
+        &self,
+        codec: CodecKind,
+        target_fps: u8,
+        scale_percent: u8,
+    ) -> Result<RemoteDesktopStreamHandle, RemoteError> {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        if let Ok(mut g) = self.video_routes.lock() {
+            g.insert(sid, tx);
+        }
+
+        let start_payload = serde_json::to_vec(&DesktopStreamStartWire {
+            codec_id: codec as u8,
+            target_fps,
+            scale_percent,
+        })?;
+        if let Err(e) = self
+            .writer
+            .send_p0(RawFrame {
+                channel: Channel::DesktopVideo,
+                msg_type: video_msg::START,
+                stream_id: sid,
+                payload: start_payload,
+            })
+            .await
+        {
+            if let Ok(mut g) = self.video_routes.lock() {
+                g.remove(&sid);
+            }
+            return Err(e);
+        }
+
+        let first = match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                if let Ok(mut g) = self.video_routes.lock() {
+                    g.remove(&sid);
+                }
+                return Err(RemoteError::Io(
+                    "Connection closed before Desktop Mode started".to_string(),
+                ));
+            }
+            Err(_) => {
+                if let Ok(mut g) = self.video_routes.lock() {
+                    g.remove(&sid);
+                }
+                return Err(RemoteError::Io(
+                    "Timed out waiting for Desktop Mode stream start".to_string(),
+                ));
+            }
+        };
+
+        if first.msg_type == video_msg::ERROR {
+            if let Ok(mut g) = self.video_routes.lock() {
+                g.remove(&sid);
+            }
+            return Err(parse_video_error(&first.payload));
+        }
+        if first.msg_type != video_msg::STARTED {
+            if let Ok(mut g) = self.video_routes.lock() {
+                g.remove(&sid);
+            }
+            return Err(RemoteError::ProtocolViolation(format!(
+                "Expected DesktopVideo STARTED response, got 0x{:02x}",
+                first.msg_type
+            )));
+        }
+
+        let started: DesktopStreamStartedWire = serde_json::from_slice(&first.payload)?;
+        let negotiated_codec = CodecKind::from_u8(started.codec_id)?;
+        let decoder = create_decoder(negotiated_codec)?;
+
+        Ok(RemoteDesktopStreamHandle {
+            stream_id: sid,
+            width: started.width,
+            height: started.height,
+            codec: negotiated_codec,
+            decoder,
+            writer: self.writer.clone(),
+            rx,
+            routes: Arc::clone(&self.video_routes),
+        })
     }
 
     pub async fn open_shell(
@@ -716,6 +891,19 @@ impl RemoteClientSession {
         drop(self.writer);
         let _ = tokio::time::timeout(Duration::from_millis(200), self.writer_task).await;
         self.reader_task.abort();
+    }
+}
+
+fn parse_video_error(payload: &[u8]) -> RemoteError {
+    let Ok(wire) = serde_json::from_slice::<DesktopStreamErrorWire>(payload) else {
+        return RemoteError::Io("Remote desktop stream failed".to_string());
+    };
+    match wire.kind.as_str() {
+        "permission_denied" => RemoteError::PermissionDenied(wire.message),
+        "unsupported_backend" => RemoteError::UnsupportedBackend(wire.message),
+        "session_busy" => RemoteError::SessionBusy(wire.message),
+        "session_locked" => RemoteError::SessionLocked(wire.message),
+        _ => RemoteError::Io(wire.message),
     }
 }
 

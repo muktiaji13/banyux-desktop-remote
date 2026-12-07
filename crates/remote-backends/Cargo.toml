@@ -9,7 +9,9 @@ authors.workspace = true
 [dependencies]
 libc.workspace = true
 remote-core.workspace = true
+serde.workspace = true
 tokio.workspace = true
 
 [build-dependencies]
+cc.workspace = true
 pkg-config.workspace = true
