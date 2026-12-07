@@ -14,6 +14,10 @@ use remote_core::protocol::{
     pty_msg, read_frame, spawn_priority_writer, write_frame, Channel, ControlMessage,
     PriorityWriterHandle, PtyOpenRequest, PtyOpenedResponse, RawFrame,
 };
+use remote_core::transfer::{
+    compute_bytes_sha256_hex, xfer_msg, DownloadMetaWire, DownloadReqWire, OverwritePolicy,
+    TransferErrorWire, UploadDoneWire, UploadOfferWire, UploadReadyWire, FILE_CHUNK_SIZE,
+};
 use remote_core::transport::{build_pinned_client_config, ALPN_PAIR, ALPN_SESSION};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -27,6 +31,7 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
 type ShellRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
+type XferRouteMap = Arc<Mutex<HashMap<u16, mpsc::UnboundedSender<RawFrame>>>>;
 type PongWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
 type ProbeWaiterMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<(), RemoteError>>>>>;
 
@@ -123,6 +128,7 @@ pub struct RemoteClientSession {
     pong_waiters: PongWaiterMap,
     probe_waiters: ProbeWaiterMap,
     shell_routes: ShellRouteMap,
+    xfer_routes: XferRouteMap,
     next_stream_id: AtomicU16,
     next_nonce: AtomicU64,
 }
@@ -278,11 +284,13 @@ impl RemoteClientSession {
         let pong_waiters: PongWaiterMap = Arc::new(Mutex::new(HashMap::new()));
         let probe_waiters: ProbeWaiterMap = Arc::new(Mutex::new(HashMap::new()));
         let shell_routes: ShellRouteMap = Arc::new(Mutex::new(HashMap::new()));
+        let xfer_routes: XferRouteMap = Arc::new(Mutex::new(HashMap::new()));
 
         let perms_rd = Arc::clone(&permissions_bits);
         let pong_map_rd = Arc::clone(&pong_waiters);
         let probe_map_rd = Arc::clone(&probe_waiters);
         let shell_map_rd = Arc::clone(&shell_routes);
+        let xfer_map_rd = Arc::clone(&xfer_routes);
         let reader_task = tokio::spawn(async move {
             while let Ok(Some(frame)) = read_frame(&mut rd).await {
                 match frame.channel {
@@ -335,11 +343,23 @@ impl RemoteClientSession {
                             let _ = tx.send(frame);
                         }
                     }
+                    Channel::FileTransfer => {
+                        let sender = xfer_map_rd
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get(&frame.stream_id).cloned());
+                        if let Some(tx) = sender {
+                            let _ = tx.send(frame);
+                        }
+                    }
                     _ => {}
                 }
             }
             // Connection closed or revoked: clear all routes so open_shell/next_output immediately wake with None!
             if let Ok(mut g) = shell_map_rd.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = xfer_map_rd.lock() {
                 g.clear();
             }
         });
@@ -353,6 +373,7 @@ impl RemoteClientSession {
             pong_waiters,
             probe_waiters,
             shell_routes,
+            xfer_routes,
             next_stream_id: AtomicU16::new(1),
             next_nonce: AtomicU64::new(1),
         })
@@ -509,6 +530,185 @@ impl RemoteClientSession {
         })
     }
 
+    pub async fn upload_bytes(
+        &self,
+        filename: &str,
+        data: &[u8],
+        overwrite_policy: OverwritePolicy,
+    ) -> Result<String, RemoteError> {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        if let Ok(mut g) = self.xfer_routes.lock() {
+            g.insert(sid, tx);
+        }
+
+        let res = async {
+            let expected_sha256 = compute_bytes_sha256_hex(data);
+            let offer_payload = serde_json::to_vec(&UploadOfferWire {
+                filename: filename.to_string(),
+                total_bytes: data.len() as u64,
+                expected_sha256: expected_sha256.clone(),
+                overwrite_policy,
+            })?;
+            self.writer
+                .send_p0(RawFrame {
+                    channel: Channel::FileTransfer,
+                    msg_type: xfer_msg::UPLOAD_OFFER,
+                    stream_id: sid,
+                    payload: offer_payload,
+                })
+                .await?;
+
+            let resp = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .map_err(|_| {
+                    RemoteError::Io("Timed out waiting for upload offer reply".to_string())
+                })?
+                .ok_or_else(|| {
+                    RemoteError::Io("Connection closed during upload offer".to_string())
+                })?;
+
+            if resp.msg_type == xfer_msg::ERROR {
+                return Err(parse_xfer_error(&resp.payload));
+            }
+            if resp.msg_type != xfer_msg::UPLOAD_READY {
+                return Err(RemoteError::ProtocolViolation(
+                    "Unexpected upload offer response".to_string(),
+                ));
+            }
+            let _ready: UploadReadyWire = serde_json::from_slice(&resp.payload)?;
+
+            for chunk in data.chunks(FILE_CHUNK_SIZE) {
+                self.writer
+                    .send_bulk_p2(RawFrame {
+                        channel: Channel::FileTransfer,
+                        msg_type: xfer_msg::CHUNK,
+                        stream_id: sid,
+                        payload: chunk.to_vec(),
+                    })
+                    .await?;
+            }
+
+            self.writer
+                .send_bulk_p2(RawFrame {
+                    channel: Channel::FileTransfer,
+                    msg_type: xfer_msg::UPLOAD_FINISH,
+                    stream_id: sid,
+                    payload: Vec::new(),
+                })
+                .await?;
+
+            let done_frame = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+                .await
+                .map_err(|_| RemoteError::Io("Timed out finalizing upload".to_string()))?
+                .ok_or_else(|| {
+                    RemoteError::Io("Connection closed finalizing upload".to_string())
+                })?;
+
+            if done_frame.msg_type == xfer_msg::ERROR {
+                return Err(parse_xfer_error(&done_frame.payload));
+            }
+            if done_frame.msg_type != xfer_msg::UPLOAD_DONE {
+                return Err(RemoteError::ProtocolViolation(
+                    "Expected UPLOAD_DONE confirmation".to_string(),
+                ));
+            }
+            let done: UploadDoneWire = serde_json::from_slice(&done_frame.payload)?;
+            if !done.sha256.eq_ignore_ascii_case(&expected_sha256) {
+                return Err(RemoteError::ProtocolViolation(
+                    "Remote SHA-256 receipt mismatch".to_string(),
+                ));
+            }
+            Ok(done.saved_filename)
+        }
+        .await;
+
+        if let Ok(mut g) = self.xfer_routes.lock() {
+            g.remove(&sid);
+        }
+        res
+    }
+
+    pub async fn download_bytes(&self, relative_path: &str) -> Result<Vec<u8>, RemoteError> {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        if let Ok(mut g) = self.xfer_routes.lock() {
+            g.insert(sid, tx);
+        }
+
+        let res = async {
+            let req_payload = serde_json::to_vec(&DownloadReqWire {
+                relative_path: relative_path.to_string(),
+            })?;
+            self.writer
+                .send_p0(RawFrame {
+                    channel: Channel::FileTransfer,
+                    msg_type: xfer_msg::DOWNLOAD_REQ,
+                    stream_id: sid,
+                    payload: req_payload,
+                })
+                .await?;
+
+            let meta_frame = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .map_err(|_| {
+                    RemoteError::Io("Timed out waiting for download metadata".to_string())
+                })?
+                .ok_or_else(|| RemoteError::Io("Connection closed during download".to_string()))?;
+
+            if meta_frame.msg_type == xfer_msg::ERROR {
+                return Err(parse_xfer_error(&meta_frame.payload));
+            }
+            if meta_frame.msg_type != xfer_msg::DOWNLOAD_META {
+                return Err(RemoteError::ProtocolViolation(
+                    "Expected DOWNLOAD_META header".to_string(),
+                ));
+            }
+            let meta: DownloadMetaWire = serde_json::from_slice(&meta_frame.payload)?;
+            let mut out = Vec::with_capacity(meta.total_bytes.min(16 * 1024 * 1024) as usize);
+
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+                    .await
+                    .map_err(|_| RemoteError::Io("Timed out receiving download chunk".to_string()))?
+                    .ok_or_else(|| RemoteError::Io("Connection closed mid-download".to_string()))?;
+
+                match frame.msg_type {
+                    xfer_msg::CHUNK => {
+                        if (out.len() + frame.payload.len()) as u64 > meta.total_bytes {
+                            return Err(RemoteError::ProtocolViolation(
+                                "Download exceeded declared total_bytes".to_string(),
+                            ));
+                        }
+                        out.extend_from_slice(&frame.payload);
+                    }
+                    xfer_msg::DOWNLOAD_EOF => break,
+                    xfer_msg::ERROR => return Err(parse_xfer_error(&frame.payload)),
+                    _ => {}
+                }
+            }
+
+            if (out.len() as u64) != meta.total_bytes {
+                return Err(RemoteError::ProtocolViolation(
+                    "Truncated file download".to_string(),
+                ));
+            }
+            let actual_sha = compute_bytes_sha256_hex(&out);
+            if !actual_sha.eq_ignore_ascii_case(&meta.sha256) {
+                return Err(RemoteError::ProtocolViolation(
+                    "Downloaded file failed SHA-256 verification".to_string(),
+                ));
+            }
+            Ok(out)
+        }
+        .await;
+
+        if let Ok(mut g) = self.xfer_routes.lock() {
+            g.remove(&sid);
+        }
+        res
+    }
+
     pub async fn close(self) {
         if let Ok(bye) = RawFrame::control_json(&ControlMessage::Goodbye) {
             let _ = self.writer.send_p0(bye).await;
@@ -516,5 +716,17 @@ impl RemoteClientSession {
         drop(self.writer);
         let _ = tokio::time::timeout(Duration::from_millis(200), self.writer_task).await;
         self.reader_task.abort();
+    }
+}
+
+fn parse_xfer_error(payload: &[u8]) -> RemoteError {
+    let Ok(wire) = serde_json::from_slice::<TransferErrorWire>(payload) else {
+        return RemoteError::Io("Remote file transfer failed".to_string());
+    };
+    match wire.kind.as_str() {
+        "permission_denied" => RemoteError::PermissionDenied(wire.message),
+        "safety" => RemoteError::SafetyViolation(wire.message),
+        "not_found" => RemoteError::NotFound(wire.message),
+        _ => RemoteError::Io(wire.message),
     }
 }

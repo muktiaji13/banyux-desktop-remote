@@ -6,8 +6,10 @@ use remote_core::config::ConfigStore;
 use remote_core::fs_safe::ensure_current_process_not_root;
 use remote_core::identity::IdentityStore;
 use remote_core::network::discover_network_interfaces;
+use remote_core::transfer::OverwritePolicy;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::path::Path;
 use tokio::io::AsyncReadExt;
 
 struct RawTermiosGuard {
@@ -77,7 +79,9 @@ async fn main() {
                    banyux-remote identity\n  \
                    banyux-remote pair <HOST_IP:PORT> <PAIRING_CODE> [CLIENT_NAME]\n  \
                    banyux-remote ping <HOST_IP:PORT> <HOST_SPKI_SHA256>\n  \
-                   banyux-remote shell <HOST_IP:PORT> <HOST_SPKI_SHA256>",
+                   banyux-remote shell <HOST_IP:PORT> <HOST_SPKI_SHA256>\n  \
+                   banyux-remote upload <HOST_IP:PORT> <HOST_SPKI_SHA256> <LOCAL_FILE> [--rename]\n  \
+                   banyux-remote download <HOST_IP:PORT> <HOST_SPKI_SHA256> <REMOTE_REL_PATH> <LOCAL_OUT>",
                 env!("CARGO_PKG_VERSION")
             );
         }
@@ -156,7 +160,7 @@ async fn main() {
                 }
             }
         }
-        Some(sub @ ("ping" | "shell")) => {
+        Some(sub @ ("ping" | "shell" | "upload" | "download")) => {
             let Some(addr_s) = args.get(1) else {
                 eprintln!("Error: '{sub}' requires <HOST_IP:PORT> <HOST_SPKI_SHA256>");
                 std::process::exit(2);
@@ -201,6 +205,67 @@ async fn main() {
                     }
                     Err(e) => {
                         eprintln!("Ping failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else if sub == "upload" {
+                let Some(local_path_s) = args.get(3) else {
+                    eprintln!("Error: 'upload' requires <LOCAL_FILE>");
+                    std::process::exit(2);
+                };
+                let policy = if args.iter().any(|a| a == "--rename") {
+                    OverwritePolicy::RenameUnique
+                } else {
+                    OverwritePolicy::RejectIfExists
+                };
+                let p = Path::new(local_path_s);
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    eprintln!("Error: invalid local filename '{local_path_s}'");
+                    std::process::exit(2);
+                };
+                let data = match std::fs::read(p) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        eprintln!("Failed reading '{local_path_s}': {e}");
+                        std::process::exit(1);
+                    }
+                };
+                match sess.upload_bytes(fname, &data, policy).await {
+                    Ok(saved) => {
+                        println!(
+                            "Uploaded {} bytes -> '{saved}' (SHA-256 verified)",
+                            data.len()
+                        );
+                        sess.close().await;
+                    }
+                    Err(e) => {
+                        eprintln!("Upload failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else if sub == "download" {
+                let Some(remote_rel) = args.get(3) else {
+                    eprintln!("Error: 'download' requires <REMOTE_REL_PATH> <LOCAL_OUT>");
+                    std::process::exit(2);
+                };
+                let Some(local_out) = args.get(4) else {
+                    eprintln!("Error: 'download' requires <REMOTE_REL_PATH> <LOCAL_OUT>");
+                    std::process::exit(2);
+                };
+                match sess.download_bytes(remote_rel).await {
+                    Ok(bytes) => {
+                        if let Err(e) = std::fs::write(local_out, &bytes) {
+                            eprintln!("Failed writing '{local_out}': {e}");
+                            std::process::exit(1);
+                        }
+                        println!(
+                            "Downloaded {} bytes -> '{local_out}' (SHA-256 verified)",
+                            bytes.len()
+                        );
+                        sess.close().await;
+                    }
+                    Err(e) => {
+                        eprintln!("Download failed: {e}");
                         std::process::exit(1);
                     }
                 }

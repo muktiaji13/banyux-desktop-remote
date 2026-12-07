@@ -336,9 +336,16 @@ impl HostServer {
                             );
                         }
 
+                        let host_cfg = shared
+                            .store
+                            .as_ref()
+                            .map(ConfigStore::host_config)
+                            .unwrap_or_default();
+
                         let _ = handle_authenticated_session(
                             tls_stream,
                             shared.host_device_id.clone(),
+                            host_cfg,
                             ctrl_handle.clone(),
                         )
                         .await;

@@ -10,4 +10,5 @@ pub mod network;
 pub mod pairing;
 pub mod permissions;
 pub mod protocol;
+pub mod transfer;
 pub mod transport;

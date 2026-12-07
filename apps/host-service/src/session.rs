@@ -2,13 +2,20 @@
 // Copyright (C) 2026 Mukutist
 
 use remote_backends::pty::PtySession;
+use remote_core::config::HostConfig;
 use remote_core::error::RemoteError;
 use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::{
     pty_msg, read_frame, spawn_priority_writer, Channel, ControlMessage, PriorityWriterHandle,
     PtyOpenRequest, PtyOpenedResponse, RawFrame,
 };
+use remote_core::transfer::{
+    xfer_msg, ActiveUploadSink, DownloadMetaWire, DownloadReqWire, TransferErrorWire,
+    TransferSandbox, UploadDoneWire, UploadOfferWire, UploadReadyWire, FILE_CHUNK_SIZE,
+};
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -77,6 +84,7 @@ impl Drop for ActivePtyEntry {
 pub async fn handle_authenticated_session<S>(
     stream: S,
     host_device_id: String,
+    host_cfg: HostConfig,
     control: SessionControlHandle,
 ) -> Result<(), RemoteError>
 where
@@ -94,6 +102,8 @@ where
     writer.send_p0(ready).await?;
 
     let mut ptys: HashMap<u16, ActivePtyEntry> = HashMap::new();
+    let mut uploads: HashMap<u16, ActiveUploadSink> = HashMap::new();
+    let mut sandbox_lazy: Option<TransferSandbox> = None;
 
     loop {
         if control.is_revoked() {
@@ -121,6 +131,9 @@ where
                     last_sent_perms = cur_perms.bits();
                     if !cur_perms.contains(PermissionsMask::SHELL) {
                         ptys.clear();
+                    }
+                    if !cur_perms.contains(PermissionsMask::FILE_WRITE) {
+                        uploads.clear();
                     }
                     let _ = writer
                         .send_p0(RawFrame::control_json(&ControlMessage::PermissionsUpdated {
@@ -171,6 +184,30 @@ where
                         }
                         handle_pty_frame(frame, &writer, &mut ptys).await?;
                     }
+                    Channel::FileTransfer => {
+                        if sandbox_lazy.is_none() {
+                            match TransferSandbox::default_for_user(
+                                host_cfg.receive_dir.clone(),
+                                host_cfg.allowed_share_dirs.clone(),
+                            ) {
+                                Ok(sb) => sandbox_lazy = Some(sb),
+                                Err(e) => {
+                                    send_xfer_error(&writer, frame.stream_id, &e).await?;
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(sb) = sandbox_lazy.as_ref() {
+                            handle_file_transfer_frame(
+                                frame,
+                                control.permissions(),
+                                sb,
+                                &writer,
+                                &mut uploads,
+                            )
+                            .await?;
+                        }
+                    }
                     _ => {
                         let err_frame = RawFrame::control_json(&ControlMessage::Error {
                             code: "unsupported_channel".to_string(),
@@ -183,9 +220,193 @@ where
         }
     }
 
+    uploads.clear();
     ptys.clear();
     drop(writer);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(100), writer_task).await;
+    Ok(())
+}
+
+async fn send_xfer_error(
+    writer: &PriorityWriterHandle,
+    stream_id: u16,
+    err: &RemoteError,
+) -> Result<(), RemoteError> {
+    let kind = match err {
+        RemoteError::PermissionDenied(_) => "permission_denied",
+        RemoteError::SafetyViolation(_) => "safety",
+        RemoteError::NotFound(_) => "not_found",
+        _ => "error",
+    };
+    let payload = serde_json::to_vec(&TransferErrorWire {
+        kind: kind.to_string(),
+        message: err.to_string(),
+    })?;
+    writer
+        .send_p0(RawFrame {
+            channel: Channel::FileTransfer,
+            msg_type: xfer_msg::ERROR,
+            stream_id,
+            payload,
+        })
+        .await
+}
+
+async fn handle_file_transfer_frame(
+    frame: RawFrame,
+    perms: PermissionsMask,
+    sandbox: &TransferSandbox,
+    writer: &PriorityWriterHandle,
+    uploads: &mut HashMap<u16, ActiveUploadSink>,
+) -> Result<(), RemoteError> {
+    let sid = frame.stream_id;
+    match frame.msg_type {
+        xfer_msg::UPLOAD_OFFER => {
+            if !perms.contains(PermissionsMask::FILE_WRITE) {
+                return send_xfer_error(
+                    writer,
+                    sid,
+                    &RemoteError::PermissionDenied("File Write permission not granted".to_string()),
+                )
+                .await;
+            }
+            let offer: UploadOfferWire = serde_json::from_slice(&frame.payload)?;
+            match sandbox.begin_upload(
+                sid,
+                &offer.filename,
+                offer.total_bytes,
+                &offer.expected_sha256,
+                offer.overwrite_policy,
+            ) {
+                Ok(sink) => {
+                    let ready_payload = serde_json::to_vec(&UploadReadyWire {
+                        target_filename: sink.target_filename().to_string(),
+                    })?;
+                    uploads.insert(sid, sink);
+                    writer
+                        .send_p0(RawFrame {
+                            channel: Channel::FileTransfer,
+                            msg_type: xfer_msg::UPLOAD_READY,
+                            stream_id: sid,
+                            payload: ready_payload,
+                        })
+                        .await?;
+                }
+                Err(err) => {
+                    send_xfer_error(writer, sid, &err).await?;
+                }
+            }
+        }
+        xfer_msg::CHUNK => {
+            if !perms.contains(PermissionsMask::FILE_WRITE) {
+                uploads.remove(&sid);
+                return send_xfer_error(
+                    writer,
+                    sid,
+                    &RemoteError::PermissionDenied("File Write permission revoked".to_string()),
+                )
+                .await;
+            }
+            if let Some(sink) = uploads.get_mut(&sid) {
+                if let Err(err) = sink.write_chunk(&frame.payload) {
+                    uploads.remove(&sid);
+                    send_xfer_error(writer, sid, &err).await?;
+                }
+            }
+        }
+        xfer_msg::UPLOAD_FINISH => {
+            if let Some(sink) = uploads.remove(&sid) {
+                match sink.finalize() {
+                    Ok((saved_filename, sha256)) => {
+                        let done_payload = serde_json::to_vec(&UploadDoneWire {
+                            saved_filename,
+                            sha256,
+                        })?;
+                        writer
+                            .send_p0(RawFrame {
+                                channel: Channel::FileTransfer,
+                                msg_type: xfer_msg::UPLOAD_DONE,
+                                stream_id: sid,
+                                payload: done_payload,
+                            })
+                            .await?;
+                    }
+                    Err(err) => {
+                        send_xfer_error(writer, sid, &err).await?;
+                    }
+                }
+            }
+        }
+        xfer_msg::CANCEL => {
+            uploads.remove(&sid);
+        }
+        xfer_msg::DOWNLOAD_REQ => {
+            if !perms.contains(PermissionsMask::FILE_READ) {
+                return send_xfer_error(
+                    writer,
+                    sid,
+                    &RemoteError::PermissionDenied("File Read permission not granted".to_string()),
+                )
+                .await;
+            }
+            let req: DownloadReqWire = serde_json::from_slice(&frame.payload)?;
+            match sandbox.open_verified_download_source(Path::new(&req.relative_path)) {
+                Ok((mut file, total_bytes, sha256, filename)) => {
+                    let meta_payload = serde_json::to_vec(&DownloadMetaWire {
+                        filename,
+                        total_bytes,
+                        sha256,
+                    })?;
+                    writer
+                        .send_p0(RawFrame {
+                            channel: Channel::FileTransfer,
+                            msg_type: xfer_msg::DOWNLOAD_META,
+                            stream_id: sid,
+                            payload: meta_payload,
+                        })
+                        .await?;
+
+                    let writer_bg = writer.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let mut buf = vec![0u8; FILE_CHUNK_SIZE];
+                        loop {
+                            match file.read(&mut buf) {
+                                Ok(0) => {
+                                    let _ = tokio::runtime::Handle::current().block_on(
+                                        writer_bg.send_bulk_p2(RawFrame {
+                                            channel: Channel::FileTransfer,
+                                            msg_type: xfer_msg::DOWNLOAD_EOF,
+                                            stream_id: sid,
+                                            payload: Vec::new(),
+                                        }),
+                                    );
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if tokio::runtime::Handle::current()
+                                        .block_on(writer_bg.send_bulk_p2(RawFrame {
+                                            channel: Channel::FileTransfer,
+                                            msg_type: xfer_msg::CHUNK,
+                                            stream_id: sid,
+                                            payload: buf[..n].to_vec(),
+                                        }))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                }
+                Err(err) => {
+                    send_xfer_error(writer, sid, &err).await?;
+                }
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
