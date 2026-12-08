@@ -3,6 +3,7 @@
 
 package org.banyux.desktopremote
 
+import org.banyux.desktopremote.input.DesktopInputFormatter
 import org.banyux.desktopremote.input.RemoteInputCommand
 import org.banyux.desktopremote.input.TouchMode
 import org.banyux.desktopremote.input.TrackpadGestureEngine
@@ -200,5 +201,65 @@ class TrackpadAndOverlayTest {
             null,
             org.banyux.desktopremote.ui.ShellInputNormalizer.pendingResizeAfterOpen(46, 28, 46, 28)
         )
+    }
+
+    @Test
+    fun atomicKeyTapAndTypeTextSerializeProperlyAndEscapeJson() {
+        val altTab = RemoteInputCommand.KeyTap(keysym = 0xFF09L, modifiers = listOf(0xFFE9L))
+        assertEquals(
+            """{"op":"key_tap","keysym":65289,"modifiers":[65513]}""",
+            altTab.toProtocolJson()
+        )
+
+        val plainTap = RemoteInputCommand.KeyTap(keysym = 0xFF1BL)
+        assertEquals(
+            """{"op":"key_tap","keysym":65307,"modifiers":[]}""",
+            plainTap.toProtocolJson()
+        )
+
+        val tricky = RemoteInputCommand.TypeText("echo \"kursor\\aman\"\n\t")
+        assertEquals(
+            """{"op":"type_text","text":"echo \"kursor\\aman\"\n\t"}""",
+            tricky.toProtocolJson()
+        )
+    }
+
+    @Test
+    fun inlineKeyboardSubmitSendsAtomicTypeTextOrFallbackEnterWhenEmpty() {
+        // Empty input + Kirim (appendEnter=false) -> nothing sent
+        assertEquals(
+            emptyList<RemoteInputCommand>(),
+            DesktopInputFormatter.resolveInlineSubmitCommands("", appendEnter = false)
+        )
+
+        // Empty input + ↵ (appendEnter=true) -> sends single atomic Return KeyTap(0xFF0D)
+        assertEquals(
+            listOf(RemoteInputCommand.KeyTap(0xFF0DL)),
+            DesktopInputFormatter.resolveInlineSubmitCommands("", appendEnter = true)
+        )
+
+        // Non-empty "kursor" + Kirim -> single atomic TypeText("kursor")
+        assertEquals(
+            listOf(RemoteInputCommand.TypeText("kursor")),
+            DesktopInputFormatter.resolveInlineSubmitCommands("kursor", appendEnter = false)
+        )
+
+        // Non-empty "ls -la" + ↵ -> single atomic TypeText("ls -la\n")
+        assertEquals(
+            listOf(RemoteInputCommand.TypeText("ls -la\n")),
+            DesktopInputFormatter.resolveInlineSubmitCommands("ls -la", appendEnter = true)
+        )
+
+        // Oversized paste (> 3000 UTF-8 bytes) splits cleanly into chunks <= 4096 bytes
+        val bigText = "kursor_".repeat(800) // 5600 bytes
+        val chunks = DesktopInputFormatter.resolveInlineSubmitCommands(bigText, appendEnter = true)
+        assertTrue(chunks.size >= 2)
+        val reconstructed = StringBuilder()
+        for (cmd in chunks) {
+            val tt = cmd as RemoteInputCommand.TypeText
+            assertTrue(tt.text.toByteArray(Charsets.UTF_8).size <= 4096)
+            reconstructed.append(tt.text)
+        }
+        assertEquals("$bigText\n", reconstructed.toString())
     }
 }

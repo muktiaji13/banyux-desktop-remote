@@ -137,6 +137,21 @@ object NativeBridge {
         return nativePollDesktopFrame(handle)
     }
 
+    fun waitForDesktopPacket(handle: Long, timeoutMs: Int): Boolean {
+        ensureLoaded()
+        return nativeWaitForDesktopPacket(handle, timeoutMs)
+    }
+
+    fun pollDirtyTilesBitmap(handle: Long, bitmap: Bitmap, waitMs: Int): Int {
+        ensureLoaded()
+        return nativePollDirtyTilesBitmap(handle, bitmap, waitMs)
+    }
+
+    fun syncCanvasToBitmap(handle: Long, bitmap: Bitmap): Int {
+        ensureLoaded()
+        return nativeSyncCanvasToBitmap(handle, bitmap)
+    }
+
     fun sendInputJson(handle: Long, jsonEvent: String) {
         ensureLoaded()
         nativeSendInputJson(handle, jsonEvent)
@@ -271,6 +286,15 @@ object NativeBridge {
 
     @JvmStatic
     private external fun nativePollDesktopFrame(handle: Long): ByteArray?
+
+    @JvmStatic
+    private external fun nativeWaitForDesktopPacket(handle: Long, timeoutMs: Int): Boolean
+
+    @JvmStatic
+    private external fun nativePollDirtyTilesBitmap(handle: Long, bitmap: Bitmap, waitMs: Int): Int
+
+    @JvmStatic
+    private external fun nativeSyncCanvasToBitmap(handle: Long, bitmap: Bitmap): Int
 
     @JvmStatic
     private external fun nativeSendInputJson(handle: Long, jsonEvent: String)

@@ -34,6 +34,87 @@ sealed class RemoteInputCommand {
         override fun toProtocolJson(): String =
             """{"op":"key","keysym":$keysym,"pressed":$pressed}"""
     }
+
+    data class KeyTap(val keysym: Long, val modifiers: List<Long> = emptyList()) : RemoteInputCommand() {
+        override fun toProtocolJson(): String {
+            val modsJson = modifiers.joinToString(",")
+            return """{"op":"key_tap","keysym":$keysym,"modifiers":[$modsJson]}"""
+        }
+    }
+
+    data class TypeText(val text: String) : RemoteInputCommand() {
+        override fun toProtocolJson(): String =
+            """{"op":"type_text","text":"${DesktopInputFormatter.escapeJsonString(text)}"}"""
+    }
+}
+
+object DesktopInputFormatter {
+    private const val MAX_CHUNK_UTF8_BYTES = 3072
+    private const val XK_RETURN = 0xFF0DL
+
+    fun escapeJsonString(s: String): String {
+        val sb = StringBuilder(s.length + 8)
+        for (ch in s) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                else -> {
+                    if (ch.code < 0x20) {
+                        sb.append(String.format("\\u%04x", ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    fun resolveInlineSubmitCommands(rawText: String, appendEnter: Boolean): List<RemoteInputCommand> {
+        if (rawText.isEmpty()) {
+            return if (appendEnter) {
+                listOf(RemoteInputCommand.KeyTap(XK_RETURN))
+            } else {
+                emptyList()
+            }
+        }
+        val payload = if (appendEnter) "$rawText\n" else rawText
+        if (payload.toByteArray(Charsets.UTF_8).size <= MAX_CHUNK_UTF8_BYTES) {
+            return listOf(RemoteInputCommand.TypeText(payload))
+        }
+
+        val out = mutableListOf<RemoteInputCommand>()
+        val cur = StringBuilder()
+        var curBytes = 0
+        var i = 0
+        while (i < payload.length) {
+            val cp = payload.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val cpBytes = when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (curBytes + cpBytes > MAX_CHUNK_UTF8_BYTES && cur.isNotEmpty()) {
+                out.add(RemoteInputCommand.TypeText(cur.toString()))
+                cur.setLength(0)
+                curBytes = 0
+            }
+            cur.appendCodePoint(cp)
+            curBytes += cpBytes
+            i += charCount
+        }
+        if (cur.isNotEmpty()) {
+            out.add(RemoteInputCommand.TypeText(cur.toString()))
+        }
+        return out
+    }
 }
 
 class TrackpadGestureEngine(

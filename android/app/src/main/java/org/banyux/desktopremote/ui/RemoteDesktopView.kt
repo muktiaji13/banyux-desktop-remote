@@ -170,10 +170,31 @@ class RemoteDesktopView(
         remoteW = width.coerceAtLeast(1)
         remoteH = height.coerceAtLeast(1)
         activeCodecId = codecId
+        if (codecId == 1) {
+            obtainOrResizeTileBitmap(remoteW, remoteH)
+        }
         gestureEngine.setRemoteDimensions(remoteW, remoteH)
         h264SurfaceView.visibility = if (codecId == 2) View.VISIBLE else View.INVISIBLE
         updateH264SurfaceViewport()
         overlayCanvasView.invalidate()
+    }
+
+    fun obtainOrResizeTileBitmap(width: Int, height: Int): Bitmap {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
+        synchronized(bitmapLock) {
+            var bmp = tileBitmap
+            if (bmp == null || bmp.isRecycled || bmp.width != w || bmp.height != h) {
+                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                tileBitmap = bmp
+            }
+            return bmp
+        }
+    }
+
+    fun notifyDirtyBitmapUpdated() {
+        postInvalidateOnAnimation()
+        overlayCanvasView.postInvalidateOnAnimation()
     }
 
     private fun updateH264SurfaceViewport() {
