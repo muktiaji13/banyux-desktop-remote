@@ -7,7 +7,7 @@
 
 #![allow(non_camel_case_types, non_snake_case, clippy::missing_safety_doc)]
 
-use crate::dirty_tiles_android::CODEC_DIRTY_TILES;
+use crate::dirty_tiles_android::{DirtyBounds, CODEC_DIRTY_TILES};
 use crate::session_core::AndroidSessionManager;
 use remote_core::error::RemoteError;
 use remote_core::transfer::OverwritePolicy;
@@ -189,7 +189,9 @@ unsafe fn jni_get_bytes(env: *mut JNIEnv, arr: jbyteArray) -> Result<Vec<u8>, Re
 
     let len = len_fn(env, arr);
     if len < 0 {
-        return Err(RemoteError::ProtocolViolation("Negative byte[] length".to_string()));
+        return Err(RemoteError::ProtocolViolation(
+            "Negative byte[] length".to_string(),
+        ));
     }
     let mut out = vec![0u8; len as usize];
     if len > 0 {
@@ -213,7 +215,9 @@ unsafe fn jni_new_bytes(env: *mut JNIEnv, data: &[u8]) -> Result<jbyteArray, Rem
     let arr = new_fn(env, len);
     if arr.is_null() {
         let _ = jni_exception_check_and_clear(env);
-        return Err(RemoteError::Io("NewByteArray allocation failed".to_string()));
+        return Err(RemoteError::Io(
+            "NewByteArray allocation failed".to_string(),
+        ));
     }
     if len > 0 {
         set_fn(env, arr, 0, len, data.as_ptr() as *const jbyte);
@@ -334,17 +338,18 @@ unsafe fn jni_emit_progress(env: *mut JNIEnv, listener: jobject, done: u64, tota
     }
     let mid = get_mid(env, cls, c"onProgress".as_ptr(), c"(JJ)V".as_ptr());
     if !mid.is_null() && !jni_exception_check_and_clear(env) {
-        let args = [
-            jvalue { j: done as jlong },
-            jvalue { j: total as jlong },
-        ];
+        let args = [jvalue { j: done as jlong }, jvalue { j: total as jlong }];
         call_void(env, listener, mid, args.as_ptr());
         let _ = jni_exception_check_and_clear(env);
     }
     jni_delete_local_ref(env, cls);
 }
 
-unsafe fn guard_jni<T>(env: *mut JNIEnv, fallback: T, body: impl FnOnce() -> Result<T, RemoteError>) -> T {
+unsafe fn guard_jni<T>(
+    env: *mut JNIEnv,
+    fallback: T,
+    body: impl FnOnce() -> Result<T, RemoteError>,
+) -> T {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(val)) => val,
         Ok(Err(err)) => {
@@ -436,8 +441,8 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
         let der = jni_get_bytes(env, pkcs8_der)?;
         let spki = jni_get_string(env, expected_host_spki)?;
         let timeout = u64::try_from(per_attempt_timeout_ms).unwrap_or(1200);
-        let handle = AndroidSessionManager::global()
-            .connect_endpoints(&endpoints, &der, &spki, timeout)?;
+        let handle =
+            AndroidSessionManager::global().connect_endpoints(&endpoints, &der, &spki, timeout)?;
         Ok(handle as jlong)
     })
 }
@@ -568,6 +573,192 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
     });
 }
 
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct AndroidBitmapInfo {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: i32,
+    flags: u32,
+}
+
+#[cfg(target_os = "android")]
+const ANDROID_BITMAP_FORMAT_RGBA_8888: i32 = 1;
+
+#[cfg(target_os = "android")]
+#[link(name = "jnigraphics")]
+extern "C" {
+    fn AndroidBitmap_getInfo(
+        env: *mut JNIEnv,
+        jbitmap: jobject,
+        info: *mut AndroidBitmapInfo,
+    ) -> i32;
+    fn AndroidBitmap_lockPixels(
+        env: *mut JNIEnv,
+        jbitmap: jobject,
+        addr_ptr: *mut *mut c_void,
+    ) -> i32;
+    fn AndroidBitmap_unlockPixels(env: *mut JNIEnv, jbitmap: jobject) -> i32;
+}
+
+const BITMAP_MISMATCH_SENTINEL: &str = "__BDR_BITMAP_DIM_MISMATCH__";
+
+#[cfg(target_os = "android")]
+unsafe fn blit_dirty_rgba_into_jbitmap(
+    env: *mut JNIEnv,
+    jbitmap: jobject,
+    rgba: &[u8],
+    fw: u32,
+    fh: u32,
+    dirty: DirtyBounds,
+) -> Result<(), RemoteError> {
+    if jbitmap.is_null() {
+        return Err(RemoteError::Config(
+            "Target Android Bitmap is null".to_string(),
+        ));
+    }
+    let mut info = AndroidBitmapInfo {
+        width: 0,
+        height: 0,
+        stride: 0,
+        format: 0,
+        flags: 0,
+    };
+    if AndroidBitmap_getInfo(env, jbitmap, &mut info) != 0 {
+        return Err(RemoteError::Io("AndroidBitmap_getInfo failed".to_string()));
+    }
+    if info.format != ANDROID_BITMAP_FORMAT_RGBA_8888
+        || info.width != fw
+        || info.height != fh
+        || info.stride < fw.saturating_mul(4)
+    {
+        return Err(RemoteError::Config(BITMAP_MISMATCH_SENTINEL.to_string()));
+    }
+    let src_stride = (fw as usize).saturating_mul(4);
+    if rgba.len() < (fh as usize).saturating_mul(src_stride) {
+        return Err(RemoteError::ProtocolViolation(
+            "Source RGBA buffer smaller than declared frame dimensions".to_string(),
+        ));
+    }
+
+    let mut pixels_void: *mut c_void = ptr::null_mut();
+    if AndroidBitmap_lockPixels(env, jbitmap, &mut pixels_void) != 0 || pixels_void.is_null() {
+        return Err(RemoteError::Io(
+            "AndroidBitmap_lockPixels failed".to_string(),
+        ));
+    }
+
+    let x1 = dirty.x.min(fw) as usize;
+    let y1 = dirty.y.min(fh) as usize;
+    let x2 = dirty.x.saturating_add(dirty.width).min(fw) as usize;
+    let y2 = dirty.y.saturating_add(dirty.height).min(fh) as usize;
+    let dst_stride = info.stride as usize;
+    let dst_base = pixels_void as *mut u8;
+
+    if x2 > x1 && y2 > y1 {
+        let copy_bytes = (x2 - x1) * 4;
+        for row in y1..y2 {
+            let src_off = row * src_stride + x1 * 4;
+            let dst_off = row * dst_stride + x1 * 4;
+            ptr::copy_nonoverlapping(
+                rgba.as_ptr().add(src_off),
+                dst_base.add(dst_off),
+                copy_bytes,
+            );
+        }
+    }
+
+    let _ = AndroidBitmap_unlockPixels(env, jbitmap);
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+unsafe fn blit_dirty_rgba_into_jbitmap(
+    _env: *mut JNIEnv,
+    _jbitmap: jobject,
+    _rgba: &[u8],
+    _fw: u32,
+    _fh: u32,
+    _dirty: DirtyBounds,
+) -> Result<(), RemoteError> {
+    Err(RemoteError::UnsupportedBackend(
+        "AndroidBitmap NDK blitter is only available on target_os=android".to_string(),
+    ))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativePollDirtyTilesBitmap(
+    env: *mut JNIEnv,
+    cls: jclass,
+    handle: jlong,
+    jbitmap: jobject,
+    wait_ms: jint,
+) -> jint {
+    guard_jni(env, 0, || {
+        let mgr = AndroidSessionManager::global();
+        let res = mgr.poll_coalesced_dirty_tiles(
+            handle as u64,
+            wait_ms.max(0) as u64,
+            |jpeg, tw, th| jni_decode_jpeg_via_bridge(env, cls, jpeg, tw, th),
+            |rgba, fw, fh, dirty| blit_dirty_rgba_into_jbitmap(env, jbitmap, rgba, fw, fh, dirty),
+        );
+        match res {
+            Ok(Some(_)) => Ok(1),
+            Ok(None) => Ok(0),
+            Err(RemoteError::Config(ref msg)) if msg == BITMAP_MISMATCH_SENTINEL => Ok(-2),
+            Err(e) => Err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativeGetCanvasDimensions(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) -> jintArray {
+    guard_jni(env, ptr::null_mut(), || {
+        let (w, h) = AndroidSessionManager::global().compositor_dimensions(handle as u64)?;
+        jni_new_ints(env, &[w as i32, h as i32])
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativeSyncCanvasToBitmap(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    jbitmap: jobject,
+) -> jint {
+    guard_jni(env, 0, || {
+        let mgr = AndroidSessionManager::global();
+        let res = mgr.sync_current_canvas(handle as u64, |rgba, fw, fh, dirty| {
+            blit_dirty_rgba_into_jbitmap(env, jbitmap, rgba, fw, fh, dirty)
+        });
+        match res {
+            Ok(true) => Ok(1),
+            Ok(false) => Ok(0),
+            Err(RemoteError::Config(ref msg)) if msg == BITMAP_MISMATCH_SENTINEL => Ok(-2),
+            Err(e) => Err(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativeWaitForDesktopPacket(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    timeout_ms: jint,
+) -> jboolean {
+    guard_jni(env, JNI_FALSE, || {
+        let ready = AndroidSessionManager::global()
+            .wait_for_desktop_packet(handle as u64, timeout_ms.max(0) as u64)?;
+        Ok(if ready { JNI_TRUE } else { JNI_FALSE })
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativePollDesktopFrame(
     env: *mut JNIEnv,
@@ -656,9 +847,9 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
     // Wrap detached_fd immediately in OwnedFd so ANY early JNI string error closes it without leaking!
     let mut fd_guard = (detached_fd >= 0).then(|| OwnedFd::from_raw_fd(detached_fd));
     guard_jni(env, ptr::null_mut(), || {
-        let owned = fd_guard
-            .take()
-            .ok_or_else(|| RemoteError::Io("Invalid negative upload file descriptor".to_string()))?;
+        let owned = fd_guard.take().ok_or_else(|| {
+            RemoteError::Io("Invalid negative upload file descriptor".to_string())
+        })?;
         let fname = jni_get_string(env, filename)?;
         let scratch = PathBuf::from(jni_get_string(env, scratch_dir)?);
         let policy = match overwrite_policy_code {
@@ -675,7 +866,12 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
             policy,
             &scratch,
             Some(&move |done, total| {
-                jni_emit_progress(env_addr as *mut JNIEnv, listener_addr as jobject, done, total);
+                jni_emit_progress(
+                    env_addr as *mut JNIEnv,
+                    listener_addr as jobject,
+                    done,
+                    total,
+                );
             }),
         )?;
         jni_new_string(env, &saved)
@@ -704,7 +900,12 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
             &rel,
             owned.into_raw_fd(),
             Some(&move |done, total| {
-                jni_emit_progress(env_addr as *mut JNIEnv, listener_addr as jobject, done, total);
+                jni_emit_progress(
+                    env_addr as *mut JNIEnv,
+                    listener_addr as jobject,
+                    done,
+                    total,
+                );
             }),
         )?;
         Ok(written as jlong)

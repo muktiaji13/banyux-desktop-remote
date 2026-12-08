@@ -18,6 +18,8 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -44,7 +46,11 @@ class MainActivity : Activity() {
     private lateinit var bannerBar: LinearLayout
     private lateinit var bannerText: TextView
     private lateinit var bannerActionBtn: TextView
+    private lateinit var bottomNav: LinearLayout
     private val navButtons = mutableMapOf<Tab, TextView>()
+
+    var isDesktopFullscreen: Boolean = false
+        private set
 
     private lateinit var devicesScreen: DevicesFragment
     private lateinit var shellScreen: ShellFragment
@@ -123,7 +129,7 @@ class MainActivity : Activity() {
         root.addView(bannerBar)
 
         // Stitch 5-item bottom navigation bar
-        val bottomNav = LinearLayout(this).apply {
+        bottomNav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(StitchTheme.BG_SURFACE)
             val padV = StitchTheme.dp(this@MainActivity, 6)
@@ -190,7 +196,42 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    fun setDesktopFullscreen(enabled: Boolean) {
+        isDesktopFullscreen = enabled
+        bottomNav.visibility = if (enabled) View.GONE else View.VISIBLE
+        if (Build.VERSION.SDK_INT >= 30) {
+            val controller = window.insetsController
+            if (controller != null) {
+                if (enabled) {
+                    controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else {
+                    controller.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (enabled) {
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
+        if (::desktopScreen.isInitialized) {
+            desktopScreen.syncFullscreenButtonLabel()
+        }
+    }
+
     fun switchTab(tab: Tab) {
+        if (tab != Tab.DESKTOP && isDesktopFullscreen) {
+            setDesktopFullscreen(false)
+        }
         if (currentTab == Tab.SHELL && tab != Tab.SHELL) {
             shellScreen.onHidden()
         }
@@ -313,6 +354,9 @@ class MainActivity : Activity() {
     }
 
     private fun onSessionDisconnectedUi(wasOverlay: Boolean) {
+        if (isDesktopFullscreen) {
+            setDesktopFullscreen(false)
+        }
         devicesScreen.refresh()
         if (currentTab == Tab.SHELL || currentTab == Tab.DESKTOP) {
             switchTab(Tab.DEVICES)

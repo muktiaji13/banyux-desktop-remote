@@ -61,11 +61,7 @@ unsafe extern "C" fn mock_exception_check(_env: *mut JNIEnv) -> u8 {
     0
 }
 
-unsafe extern "C" fn mock_new_string(
-    _env: *mut JNIEnv,
-    chars: *const u16,
-    len: jsize,
-) -> jstring {
+unsafe extern "C" fn mock_new_string(_env: *mut JNIEnv, chars: *const u16, len: jsize) -> jstring {
     let slice = if len > 0 && !chars.is_null() {
         std::slice::from_raw_parts(chars, len as usize)
     } else {
@@ -91,11 +87,7 @@ unsafe extern "C" fn mock_get_string_chars(
     ms.units.as_ptr()
 }
 
-unsafe extern "C" fn mock_release_string_chars(
-    _env: *mut JNIEnv,
-    _s: jstring,
-    _chars: *const u16,
-) {
+unsafe extern "C" fn mock_release_string_chars(_env: *mut JNIEnv, _s: jstring, _chars: *const u16) {
 }
 
 unsafe extern "C" fn mock_get_array_length(_env: *mut JNIEnv, arr: jobject) -> jsize {
@@ -111,11 +103,7 @@ unsafe extern "C" fn mock_get_byte_array_region(
     buf: *mut i8,
 ) {
     let v = &*(arr as *const Vec<u8>);
-    ptr::copy_nonoverlapping(
-        v.as_ptr().add(start as usize),
-        buf as *mut u8,
-        len as usize,
-    );
+    ptr::copy_nonoverlapping(v.as_ptr().add(start as usize), buf as *mut u8, len as usize);
 }
 
 fn build_utf16_only_jni_vtable() -> Vec<*const c_void> {

@@ -14,6 +14,45 @@ const MAX_DIMENSION: u32 = 4096;
 const MAX_TILES_PER_FRAME: usize = 2048;
 const MAX_ZSTD_TILE_PIXELS: u32 = 64 * 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyBounds {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DirtyBounds {
+    pub fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x1 = self.x.min(other.x);
+        let y1 = self.y.min(other.y);
+        let x2 = self
+            .x
+            .saturating_add(self.width)
+            .max(other.x.saturating_add(other.width));
+        let y2 = self
+            .y
+            .saturating_add(self.height)
+            .max(other.y.saturating_add(other.height));
+        Self {
+            x: x1,
+            y: y1,
+            width: x2.saturating_sub(x1),
+            height: y2.saturating_sub(y1),
+        }
+    }
+}
+
 pub struct AndroidDirtyTilesCompositor {
     width: u32,
     height: u32,
@@ -46,8 +85,20 @@ impl AndroidDirtyTilesCompositor {
     pub fn apply_wire_packet<F>(
         &mut self,
         raw_video_frame: &[u8],
-        mut decode_jpeg_rgba: F,
+        decode_jpeg_rgba: F,
     ) -> Result<(u32, u32), RemoteError>
+    where
+        F: FnMut(&[u8], u32, u32) -> Result<Vec<u8>, RemoteError>,
+    {
+        let (w, h, _) = self.apply_wire_packet_bounds(raw_video_frame, decode_jpeg_rgba)?;
+        Ok((w, h))
+    }
+
+    pub fn apply_wire_packet_bounds<F>(
+        &mut self,
+        raw_video_frame: &[u8],
+        mut decode_jpeg_rgba: F,
+    ) -> Result<(u32, u32, DirtyBounds), RemoteError>
     where
         F: FnMut(&[u8], u32, u32) -> Result<Vec<u8>, RemoteError>,
     {
@@ -62,6 +113,7 @@ impl AndroidDirtyTilesCompositor {
                 "Expected DirtyTiles codec_id 1, got {codec_id}"
             )));
         }
+        let is_keyframe = raw_video_frame[1] != 0;
         let width = u32::from(u16::from_be_bytes([raw_video_frame[2], raw_video_frame[3]]));
         let height = u32::from(u16::from_be_bytes([raw_video_frame[4], raw_video_frame[5]]));
         if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
@@ -70,11 +122,23 @@ impl AndroidDirtyTilesCompositor {
             ));
         }
 
-        if self.width != width || self.height != height {
+        let resized = self.width != width || self.height != height;
+        if resized {
             self.width = width;
             self.height = height;
             self.canvas_rgba = vec![0u8; (width as usize) * (height as usize) * 4];
         }
+
+        let mut dirty_union = if resized || is_keyframe {
+            DirtyBounds {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }
+        } else {
+            DirtyBounds::default()
+        };
 
         let buf = &raw_video_frame[8..];
         let tile_count = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
@@ -175,9 +239,15 @@ impl AndroidDirtyTilesCompositor {
                 self.canvas_rgba[dst_off..dst_off + row_bytes]
                     .copy_from_slice(&tile_rgba[src_off..src_off + row_bytes]);
             }
+            dirty_union = dirty_union.union(DirtyBounds {
+                x: rx,
+                y: ry,
+                width: rw,
+                height: rh,
+            });
         }
 
-        Ok((self.width, self.height))
+        Ok((self.width, self.height, dirty_union))
     }
 }
 
@@ -198,9 +268,9 @@ fn decompress_zstd_exact(compressed: &[u8], expected_len: usize) -> Result<Vec<u
         filled += n;
     }
     let mut extra = [0u8; 1];
-    let extra_n = decoder.read(&mut extra).map_err(|e| {
-        RemoteError::ProtocolViolation(format!("Zstd trailing check failed: {e}"))
-    })?;
+    let extra_n = decoder
+        .read(&mut extra)
+        .map_err(|e| RemoteError::ProtocolViolation(format!("Zstd trailing check failed: {e}")))?;
     if extra_n != 0 {
         return Err(RemoteError::ProtocolViolation(
             "Zstd tile expanded beyond declared rectangle bytes".to_string(),

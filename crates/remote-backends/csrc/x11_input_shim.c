@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <X11/Xlib.h>
+#include <X11/keysym.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/dpms.h>
 
@@ -13,6 +14,7 @@ typedef struct {
     int screen;
     int width;
     int height;
+    int scratch_keycode;
 } BdrX11InputCtx;
 
 extern void bdr_x11_ensure_threads_init(void);
@@ -116,6 +118,110 @@ int bdr_x11_in_keycode(void *handle, unsigned int keycode, int pressed) {
     BdrX11InputCtx *ctx = (BdrX11InputCtx *)handle;
     if (!XTestFakeKeyEvent(ctx->dpy, keycode, pressed ? True : False, CurrentTime)) {
         return -2;
+    }
+    XSync(ctx->dpy, False);
+    return 0;
+}
+
+static int find_or_bind_scratch_keycode(BdrX11InputCtx *ctx, KeySym ks) {
+    if (ctx->scratch_keycode == 0) {
+        int min_kc = 8, max_kc = 255;
+        XDisplayKeycodes(ctx->dpy, &min_kc, &max_kc);
+        for (int kc = max_kc; kc >= min_kc; --kc) {
+            int syms_per_kc = 0;
+            KeySym *map = XGetKeyboardMapping(ctx->dpy, (KeyCode)kc, 1, &syms_per_kc);
+            int empty = 1;
+            if (map) {
+                for (int i = 0; i < syms_per_kc; ++i) {
+                    if (map[i] != NoSymbol) {
+                        empty = 0;
+                        break;
+                    }
+                }
+                XFree(map);
+            }
+            if (empty) {
+                ctx->scratch_keycode = kc;
+                break;
+            }
+        }
+    }
+    if (ctx->scratch_keycode == 0) {
+        return 0;
+    }
+    KeySym syms[2] = { ks, ks };
+    XChangeKeyboardMapping(ctx->dpy, ctx->scratch_keycode, 2, syms, 1);
+    XSync(ctx->dpy, False);
+    return ctx->scratch_keycode;
+}
+
+int bdr_x11_in_key_tap(
+    void *handle,
+    unsigned long keysym,
+    const unsigned long *mods,
+    int mod_count
+) {
+    if (!handle || mod_count < 0 || mod_count > 8) return -1;
+    BdrX11InputCtx *ctx = (BdrX11InputCtx *)handle;
+
+    KeySym target_ks = (KeySym)keysym;
+    KeyCode kc = XKeysymToKeycode(ctx->dpy, target_ks);
+    int need_auto_shift = 0;
+
+    if (kc != 0) {
+        int syms_per_kc = 0;
+        KeySym *map = XGetKeyboardMapping(ctx->dpy, kc, 1, &syms_per_kc);
+        if (map) {
+            if (syms_per_kc >= 2 && map[0] != target_ks && map[1] == target_ks) {
+                need_auto_shift = 1;
+            }
+            XFree(map);
+        }
+    } else {
+        int scratch = find_or_bind_scratch_keycode(ctx, target_ks);
+        if (scratch <= 0) {
+            return -2;
+        }
+        kc = (KeyCode)scratch;
+    }
+
+    unsigned int active_mods[10];
+    int active_mod_len = 0;
+    int has_shift = 0;
+    KeyCode shift_kc = XKeysymToKeycode(ctx->dpy, XK_Shift_L);
+
+    for (int i = 0; i < mod_count; ++i) {
+        KeyCode mkc = XKeysymToKeycode(ctx->dpy, (KeySym)mods[i]);
+        if (mkc != 0) {
+            if (mkc == shift_kc) {
+                has_shift = 1;
+            }
+            active_mods[active_mod_len++] = (unsigned int)mkc;
+        }
+    }
+    if (need_auto_shift && !has_shift && shift_kc != 0) {
+        active_mods[active_mod_len++] = (unsigned int)shift_kc;
+    }
+
+    for (int i = 0; i < active_mod_len; ++i) {
+        if (!XTestFakeKeyEvent(ctx->dpy, active_mods[i], True, CurrentTime)) {
+            for (int j = i - 1; j >= 0; --j) {
+                XTestFakeKeyEvent(ctx->dpy, active_mods[j], False, CurrentTime);
+            }
+            XSync(ctx->dpy, False);
+            return -3;
+        }
+    }
+    if (!XTestFakeKeyEvent(ctx->dpy, (unsigned int)kc, True, CurrentTime)) {
+        for (int i = active_mod_len - 1; i >= 0; --i) {
+            XTestFakeKeyEvent(ctx->dpy, active_mods[i], False, CurrentTime);
+        }
+        XSync(ctx->dpy, False);
+        return -3;
+    }
+    XTestFakeKeyEvent(ctx->dpy, (unsigned int)kc, False, CurrentTime);
+    for (int i = active_mod_len - 1; i >= 0; --i) {
+        XTestFakeKeyEvent(ctx->dpy, active_mods[i], False, CurrentTime);
     }
     XSync(ctx->dpy, False);
     return 0;

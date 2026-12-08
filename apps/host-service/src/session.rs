@@ -6,7 +6,7 @@ use remote_backends::capture::{
     open_capture_backend_for_caps, AdaptiveStreamGovernor, DamageRect, DesktopCaptureBackend,
 };
 use remote_backends::codec::{create_encoder, CodecKind, FrameEncoder};
-use remote_backends::probe::{cached_session_lock_state, probe_desktop_session, LockState};
+use remote_backends::probe::{fast_cached_session_lock_state, probe_desktop_session, LockState};
 use remote_backends::pty::PtySession;
 use remote_backends::x11_input::{evaluate_input_lock_gate, X11InputInjector};
 use remote_core::config::HostConfig;
@@ -387,10 +387,10 @@ async fn handle_desktop_input_frame(
         return Ok(());
     }
 
-    let caps = probe_desktop_session();
-    if let Err(lock_err) =
-        evaluate_input_lock_gate(caps.lock_state, host_cfg.allow_desktop_when_locked)
-    {
+    if let Err(lock_err) = evaluate_input_lock_gate(
+        fast_cached_session_lock_state(),
+        host_cfg.allow_desktop_when_locked,
+    ) {
         *input_injector = None;
         if want_reply {
             return send_input_error(writer, sid, &lock_err).await;
@@ -693,6 +693,7 @@ fn spawn_desktop_capture_worker(
     tokio::task::spawn_blocking(move || {
         let preempt_notify = lease.preempt_notify();
         let mut first_frame = true;
+        let mut pending_resync_full = false;
         let mut scaled_buf: Vec<u8> = Vec::new();
 
         while !stop_flag.load(Ordering::SeqCst)
@@ -702,34 +703,39 @@ fn spawn_desktop_capture_worker(
             && control
                 .permissions()
                 .contains(PermissionsMask::DESKTOP_VIEW)
-            && evaluate_input_lock_gate(cached_session_lock_state(), allow_desktop_when_locked)
+            && evaluate_input_lock_gate(fast_cached_session_lock_state(), allow_desktop_when_locked)
                 .is_ok()
         {
             let cycle_t0 = Instant::now();
-            match capture.capture_next_dirty() {
+            match capture.capture_next_dirty_borrowed_with_full(pending_resync_full) {
                 Ok(Some(captured)) => {
+                    let force_kf = first_frame || pending_resync_full || captured.is_full_frame;
                     let scale_pct = governor.scale_percent();
                     let (enc_w, enc_h, rgba_ref, rects) = if scale_pct == 100 {
                         (
                             captured.width,
                             captured.height,
-                            captured.rgba.as_slice(),
+                            captured.rgba,
                             captured.damage_rects,
                         )
                     } else {
-                        let (sw, sh) = scale_rgba_into(
-                            &captured.rgba,
+                        let (dst_w, dst_h) =
+                            scaled_dimensions(captured.width, captured.height, scale_pct);
+                        let scaled_rects =
+                            scale_damage_rects(&captured.damage_rects, dst_w, dst_h, scale_pct);
+                        scale_rgba_dirty_into(
+                            captured.rgba,
                             captured.width,
                             captured.height,
-                            scale_pct,
+                            dst_w,
+                            dst_h,
+                            &scaled_rects,
+                            force_kf,
                             &mut scaled_buf,
                         );
-                        let scaled_rects =
-                            scale_damage_rects(&captured.damage_rects, sw, sh, scale_pct);
-                        (sw, sh, scaled_buf.as_slice(), scaled_rects)
+                        (dst_w, dst_h, scaled_buf.as_slice(), scaled_rects)
                     };
 
-                    let force_kf = first_frame || captured.is_full_frame;
                     match encoder.encode_rgba(rgba_ref, enc_w, enc_h, &rects, force_kf) {
                         Ok(pkt) => {
                             first_frame = false;
@@ -740,7 +746,10 @@ fn spawn_desktop_capture_worker(
                                 stream_id,
                                 payload: wire_bytes,
                             });
-                            governor.observe_encode_cycle(cycle_t0, !accepted_clean);
+                            // If p1_video_slot replaced an unsent delta frame under socket backpressure,
+                            // force a full resync capture on the next cycle so no tile stays stale!
+                            pending_resync_full = !accepted_clean;
+                            governor.observe_frame_cycle(cycle_t0, !accepted_clean, force_kf);
                         }
                         Err(_) => break,
                     }
@@ -751,17 +760,19 @@ fn spawn_desktop_capture_worker(
                 Err(_) => break,
             }
 
-            let wait_dur = governor.frame_interval();
-            let should_stop = rt_handle.block_on(async {
-                tokio::select! {
-                    biased;
-                    _ = stop_notify.notified() => true,
-                    _ = preempt_notify.notified() => true,
-                    _ = tokio::time::sleep(wait_dur) => false,
+            let wait_dur = governor.frame_interval().saturating_sub(cycle_t0.elapsed());
+            if !wait_dur.is_zero() {
+                let should_stop = rt_handle.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = stop_notify.notified() => true,
+                        _ = preempt_notify.notified() => true,
+                        _ = tokio::time::sleep(wait_dur) => false,
+                    }
+                });
+                if should_stop {
+                    break;
                 }
-            });
-            if should_stop {
-                break;
             }
         }
         // Explicit deterministic drop order: capture (XShm) -> encoder (OpenH264/TJ) -> lease
@@ -780,28 +791,48 @@ fn scaled_dimensions(w: u32, h: u32, scale_pct: u8) -> (u32, u32) {
     (sw, sh)
 }
 
-fn scale_rgba_into(
+#[allow(clippy::too_many_arguments)]
+fn scale_rgba_dirty_into(
     src: &[u8],
     src_w: u32,
     src_h: u32,
-    scale_pct: u8,
+    dst_w: u32,
+    dst_h: u32,
+    scaled_rects: &[DamageRect],
+    force_full: bool,
     dst: &mut Vec<u8>,
-) -> (u32, u32) {
-    let (dst_w, dst_h) = scaled_dimensions(src_w, src_h, scale_pct);
+) {
     let needed = (dst_w * dst_h * 4) as usize;
-    if dst.len() != needed {
+    let resized = dst.len() != needed;
+    if resized {
         dst.resize(needed, 0);
     }
-    for dy in 0..dst_h {
-        let sy = ((dy * src_h) / dst_h).min(src_h.saturating_sub(1));
-        for dx in 0..dst_w {
-            let sx = ((dx * src_w) / dst_w).min(src_w.saturating_sub(1));
-            let s_off = ((sy * src_w + sx) * 4) as usize;
-            let d_off = ((dy * dst_w + dx) * 4) as usize;
-            dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+    let full = [DamageRect {
+        x: 0,
+        y: 0,
+        width: dst_w as u16,
+        height: dst_h as u16,
+    }];
+    let regions = if force_full || resized || scaled_rects.is_empty() {
+        &full[..]
+    } else {
+        scaled_rects
+    };
+    for r in regions {
+        let x1 = u32::from(r.x).min(dst_w);
+        let y1 = u32::from(r.y).min(dst_h);
+        let x2 = x1.saturating_add(u32::from(r.width)).min(dst_w);
+        let y2 = y1.saturating_add(u32::from(r.height)).min(dst_h);
+        for dy in y1..y2 {
+            let sy = ((dy * src_h) / dst_h).min(src_h.saturating_sub(1));
+            for dx in x1..x2 {
+                let sx = ((dx * src_w) / dst_w).min(src_w.saturating_sub(1));
+                let s_off = ((sy * src_w + sx) * 4) as usize;
+                let d_off = ((dy * dst_w + dx) * 4) as usize;
+                dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+            }
         }
     }
-    (dst_w, dst_h)
 }
 
 fn scale_damage_rects(

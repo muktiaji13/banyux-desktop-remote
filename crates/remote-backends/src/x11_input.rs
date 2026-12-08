@@ -3,7 +3,7 @@
 
 use crate::probe::LockState;
 use remote_core::error::RemoteError;
-use remote_core::protocol::InputEvent;
+use remote_core::protocol::{InputEvent, MAX_KEY_TAP_MODIFIERS, MAX_TYPE_TEXT_BYTES};
 use std::collections::BTreeSet;
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
 use std::ptr;
@@ -23,6 +23,12 @@ extern "C" {
         out_keycode: *mut c_uint,
     ) -> c_int;
     fn bdr_x11_in_keycode(handle: *mut c_void, keycode: c_uint, pressed: c_int) -> c_int;
+    fn bdr_x11_in_key_tap(
+        handle: *mut c_void,
+        keysym: c_ulong,
+        mods: *const c_ulong,
+        mod_count: c_int,
+    ) -> c_int;
     fn bdr_x11_in_close(handle: *mut c_void);
     fn bdr_x11_query_input_state(
         keysym: c_ulong,
@@ -118,20 +124,22 @@ impl X11InputInjector {
     }
 
     pub fn inject(&mut self, event: &InputEvent) -> Result<(), RemoteError> {
-        match *event {
+        match event {
             InputEvent::Move {
                 x_norm,
                 y_norm,
                 monitor: _,
             } => {
                 let rc = unsafe {
-                    bdr_x11_in_move_norm(self.handle, c_int::from(x_norm), c_int::from(y_norm))
+                    bdr_x11_in_move_norm(self.handle, c_int::from(*x_norm), c_int::from(*y_norm))
                 };
                 if rc != 0 {
                     return Err(RemoteError::Io("XTest pointer move failed".to_string()));
                 }
             }
             InputEvent::Button { button, pressed } => {
+                let button = *button;
+                let pressed = *pressed;
                 if !(1..=9).contains(&button) {
                     return Err(RemoteError::ProtocolViolation(format!(
                         "Unsupported mouse button {button}"
@@ -146,6 +154,8 @@ impl X11InputInjector {
                 self.tracker.record_button(button, pressed);
             }
             InputEvent::Scroll { dx, dy } => {
+                let dx = *dx;
+                let dy = *dy;
                 if dy != 0 {
                     let btn: c_uint = if dy < 0 { 4 } else { 5 };
                     let steps = dy.unsigned_abs().min(8);
@@ -172,6 +182,8 @@ impl X11InputInjector {
                 }
             }
             InputEvent::Key { keysym, pressed } => {
+                let keysym = *keysym;
+                let pressed = *pressed;
                 let mut keycode: c_uint = 0;
                 let rc = unsafe {
                     bdr_x11_in_keysym(
@@ -186,6 +198,66 @@ impl X11InputInjector {
                 }
                 if rc == 0 && keycode != 0 {
                     self.tracker.record_keycode(keycode, pressed);
+                }
+            }
+            InputEvent::KeyTap { keysym, modifiers } => {
+                if modifiers.len() > MAX_KEY_TAP_MODIFIERS {
+                    return Err(RemoteError::ProtocolViolation(format!(
+                        "KeyTap modifiers ({}) exceed MAX_KEY_TAP_MODIFIERS ({MAX_KEY_TAP_MODIFIERS})",
+                        modifiers.len()
+                    )));
+                }
+                let mod_ulongs: Vec<c_ulong> =
+                    modifiers.iter().map(|&m| c_ulong::from(m)).collect();
+                let mod_ptr = if mod_ulongs.is_empty() {
+                    ptr::null()
+                } else {
+                    mod_ulongs.as_ptr()
+                };
+                let rc = unsafe {
+                    bdr_x11_in_key_tap(
+                        self.handle,
+                        c_ulong::from(*keysym),
+                        mod_ptr,
+                        mod_ulongs.len() as c_int,
+                    )
+                };
+                if rc == -3 || rc == -1 {
+                    return Err(RemoteError::Io("XTest atomic key tap failed".to_string()));
+                }
+            }
+            InputEvent::TypeText { text } => {
+                if text.len() > MAX_TYPE_TEXT_BYTES {
+                    return Err(RemoteError::ProtocolViolation(format!(
+                        "TypeText length ({}) exceeds MAX_TYPE_TEXT_BYTES ({MAX_TYPE_TEXT_BYTES})",
+                        text.len()
+                    )));
+                }
+                let mut chars = text.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if ch == '\r' {
+                        if chars.peek() == Some(&'\n') {
+                            let _ = chars.next();
+                        }
+                        let rc = unsafe { bdr_x11_in_key_tap(self.handle, 0xFF0D, ptr::null(), 0) };
+                        if rc == -3 || rc == -1 {
+                            return Err(RemoteError::Io("XTest Return key tap failed".to_string()));
+                        }
+                        continue;
+                    }
+                    let ks: c_ulong = match ch {
+                        '\n' => 0xFF0D,
+                        '\t' => 0xFF09,
+                        c if (c as u32) < 0x20 => continue,
+                        c if (c as u32) <= 0x7E => c_ulong::from(c as u32),
+                        c => c_ulong::from(0x0100_0000u32 | (c as u32)),
+                    };
+                    let rc = unsafe { bdr_x11_in_key_tap(self.handle, ks, ptr::null(), 0) };
+                    if rc == -3 || rc == -1 {
+                        return Err(RemoteError::Io(
+                            "XTest TypeText character injection failed".to_string(),
+                        ));
+                    }
                 }
             }
         }

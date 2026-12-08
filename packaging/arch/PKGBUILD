@@ -1,6 +1,6 @@
 # Maintainer: Mukutist <banyux-dev@mukutist.my.id>
 pkgname=banyux-desktop-remote
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Lightweight TLS 1.3 mutual-pinned remote shell and desktop access suite for Linux & BANYUX OS"
 arch=('x86_64')

@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Automated GitHub Release pipeline for BANYUX Desktop Remote (Linux .deb/.tar.gz/install.sh + Android .apk)
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]*'
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-verify:
+    name: Verify, Test & Package Linux (.deb) + Android (.apk)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Git tag matches Cargo.toml version
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          CARGO_VER="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
+          EXPECTED_TAG="v${CARGO_VER}"
+          if [[ "${TAG_NAME}" != "${EXPECTED_TAG}" && "${TAG_NAME}" != "${EXPECTED_TAG}-"* ]]; then
+            echo "Error: Git tag '${TAG_NAME}' does not match Cargo.toml version '${CARGO_VER}'." >&2
+            exit 1
+          fi
+          echo "APP_VERSION=${CARGO_VER}" >> "${GITHUB_ENV}"
+
+      - name: Install Ubuntu 24.04 Linux build, GTK4, VTE4, X11, Codec & Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgtk-4-dev \
+            libvte-2.91-gtk4-dev \
+            libsecret-1-dev \
+            libsecret-tools \
+            libx11-dev \
+            libxext-dev \
+            libxdamage-dev \
+            libxfixes-dev \
+            libxrandr-dev \
+            libxtst-dev \
+            libopenh264-dev \
+            libturbojpeg0-dev \
+            libzstd-dev \
+            desktop-file-utils \
+            dpkg-dev \
+            xvfb \
+            xauth \
+            dbus-daemon \
+            dbus-x11 \
+            x11-utils
+
+      - name: Set up JDK 17 for Android Gradle build
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install stable Rust toolchain & Android cross-compilation targets
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
+          rustup component add --toolchain stable rustfmt clippy
+          rustup target add aarch64-linux-android x86_64-linux-android
+
+      - name: Provision Android SDK Platform 35, Build-Tools 35.0.0 & NDK r26b (26.1.10909125)
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/26.1.10909125" >> "${GITHUB_ENV}"
+          SDKMGR=""
+          for cand in \
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "${SDK_ROOT}/cmdline-tools/bin/sdkmanager" \
+            "$(which sdkmanager 2>/dev/null || true)"; do
+            if [[ -n "${cand}" && -x "${cand}" ]]; then
+              SDKMGR="${cand}"
+              break
+            fi
+          done
+          if [[ -z "${SDKMGR}" ]]; then
+            echo "Error: sdkmanager not found under ${SDK_ROOT}" >&2
+            exit 1
+          fi
+          yes | "${SDKMGR}" --licenses >/dev/null || true
+          "${SDKMGR}" "platforms;android-35" "build-tools;35.0.0" "ndk;26.1.10909125"
+
+      - name: Check formatting and strict Clippy lints
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+
+      - name: Build & test multi-ABI Android Companion APKs (JNI + JUnit + Debug/Release APKs)
+        run: |
+          bash scripts/build-android-apk.sh
+          test -f "dist/android/banyux-remote-v${APP_VERSION}.apk"
+          test -f "dist/android/banyux-remote-v${APP_VERSION}-debug.apk"
+
+      - name: Build Linux release binaries, .deb, .tar.gz, standalone install.sh & SHA256SUMS
+        run: |
+          bash scripts/build-deb.sh
+          OUT_DIR="target/release-assets/v${APP_VERSION}"
+          ls -lh "${OUT_DIR}"
+          (cd "${OUT_DIR}" && sha256sum -c SHA256SUMS)
+
+      - name: Run full Rust + GTK4 + X11 integration & security test suites under Xvfb
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+          GTK_A11Y: none
+          NO_AT_BRIDGE: "1"
+        run: |
+          dbus-run-session -- xvfb-run -a -s "-noreset -screen 0 1280x720x24" \
+            cargo test --locked --features gtk-ui -- --test-threads=1
+
+      - name: Validate real Ubuntu 24.04 .deb installation & clean removal
+        run: |
+          OUT_DIR="target/release-assets/v${APP_VERSION}"
+          DEB_FILE="${OUT_DIR}/banyux-desktop-remote_${APP_VERSION}_amd64.deb"
+          dpkg-deb --info "${DEB_FILE}"
+          sudo apt-get install -y "./${DEB_FILE}"
+          dpkg --verify banyux-desktop-remote
+          /usr/bin/banyux-remote-host --version
+          /usr/bin/banyux-remote --version
+          desktop-file-validate /usr/share/applications/org.banyux.DesktopRemote.desktop
+          sudo apt-get remove -y banyux-desktop-remote
+
+      - name: Upload verified Linux & Android release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: banyux-desktop-remote-release-assets
+          path: |
+            target/release-assets/v${{ env.APP_VERSION }}/banyux-desktop-remote_${{ env.APP_VERSION }}_amd64.deb
+            target/release-assets/v${{ env.APP_VERSION }}/banyux-desktop-remote-linux-amd64.tar.gz
+            target/release-assets/v${{ env.APP_VERSION }}/banyux-remote-v${{ env.APP_VERSION }}.apk
+            target/release-assets/v${{ env.APP_VERSION }}/banyux-remote-v${{ env.APP_VERSION }}-debug.apk
+            target/release-assets/v${{ env.APP_VERSION }}/install.sh
+            target/release-assets/v${{ env.APP_VERSION }}/INSTALL.md
+            target/release-assets/v${{ env.APP_VERSION }}/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: banyux-desktop-remote-release-assets
+          path: dist-assets
+      - name: Re-verify SHA256SUMS before publishing
+        run: |
+          chmod +x dist-assets/install.sh
+          ls -lh dist-assets/
+          (cd dist-assets && sha256sum -c SHA256SUMS)
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          NOTES_FILE="packaging/release/RELEASE_NOTES_${TAG_NAME}.md"
+          if gh release view "${TAG_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" dist-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+          elif [[ -f "${NOTES_FILE}" ]]; then
+            gh release create "${TAG_NAME}" dist-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --title "BANYUX Desktop Remote ${TAG_NAME}" \
+              --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG_NAME}" dist-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --title "BANYUX Desktop Remote ${TAG_NAME}" \
+              --generate-notes
+          fi

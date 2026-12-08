@@ -22,6 +22,7 @@ typedef struct {
     XImage *ximg;
     XShmSegmentInfo shminfo;
     Damage damage;
+    XserverRegion damage_region;
     int damage_event_base;
     int has_xfixes;
     int initial_sent;
@@ -129,12 +130,259 @@ void *bdr_x11_cap_open(const char *display_name, int *out_w, int *out_h) {
     /* Mark IPC_RMID immediately after X server attaches so no SHM segment can ever leak on crash */
     shmctl(ctx->shminfo.shmid, IPC_RMID, NULL);
 
-    ctx->damage = XDamageCreate(dpy, root, XDamageReportBoundingBox);
+    ctx->damage = XDamageCreate(dpy, root, XDamageReportNonEmpty);
+    if (ctx->has_xfixes) {
+        ctx->damage_region = XFixesCreateRegion(dpy, NULL, 0);
+    }
     XSync(dpy, False);
 
     if (out_w) *out_w = ctx->width;
     if (out_h) *out_h = ctx->height;
     return ctx;
+}
+
+typedef struct {
+    int x1;
+    int y1;
+    int x2;
+    int y2;
+} BdrBox;
+
+static void convert_bgra_rect_to_rgba(
+    const BdrX11Cap *ctx,
+    uint8_t *out_rgba,
+    int x1,
+    int y1,
+    int x2,
+    int y2
+) {
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > ctx->width) x2 = ctx->width;
+    if (y2 > ctx->height) y2 = ctx->height;
+    if (x2 <= x1 || y2 <= y1) return;
+
+    int bpp = ctx->ximg->bits_per_pixel;
+    int stride = ctx->ximg->bytes_per_line;
+    const uint8_t *src = (const uint8_t *)ctx->ximg->data;
+
+    for (int y = y1; y < y2; ++y) {
+        const uint8_t *srow = src + (size_t)y * (size_t)stride;
+        uint8_t *drow = out_rgba + (size_t)y * (size_t)ctx->width * 4;
+        if (bpp == 32) {
+            for (int x = x1; x < x2; ++x) {
+                drow[x * 4 + 0] = srow[x * 4 + 2]; /* R */
+                drow[x * 4 + 1] = srow[x * 4 + 1]; /* G */
+                drow[x * 4 + 2] = srow[x * 4 + 0]; /* B */
+                drow[x * 4 + 3] = 255;
+            }
+        } else {
+            for (int x = x1; x < x2; ++x) {
+                unsigned long px = XGetPixel(ctx->ximg, x, y);
+                drow[x * 4 + 0] = (uint8_t)((px >> 16) & 0xFF);
+                drow[x * 4 + 1] = (uint8_t)((px >> 8) & 0xFF);
+                drow[x * 4 + 2] = (uint8_t)(px & 0xFF);
+                drow[x * 4 + 3] = 255;
+            }
+        }
+    }
+}
+
+int bdr_x11_cap_poll_rects(
+    void *handle,
+    int force_full,
+    uint8_t *out_rgba,
+    size_t out_cap,
+    uint16_t *out_rects_xywh,
+    int max_rects,
+    int *out_rect_count,
+    int *out_is_full
+) {
+    if (!handle || !out_rgba || !out_rects_xywh || max_rects <= 0 || !out_rect_count || !out_is_full) {
+        return -1;
+    }
+    BdrX11Cap *ctx = (BdrX11Cap *)handle;
+    size_t needed = (size_t)ctx->width * (size_t)ctx->height * 4;
+    if (out_cap < needed) {
+        return -1;
+    }
+
+    int had_damage = 0;
+    while (XPending(ctx->dpy) > 0) {
+        XEvent ev;
+        XNextEvent(ctx->dpy, &ev);
+        if (ev.type == ctx->damage_event_base + XDamageNotify) {
+            had_damage = 1;
+        }
+    }
+
+    BdrBox clusters[16];
+    int cluster_cap = max_rects < 16 ? max_rects : 16;
+    int cluster_len = 0;
+    int is_full = 0;
+
+    if (!ctx->initial_sent || force_full) {
+        ctx->initial_sent = 1;
+        is_full = 1;
+        XDamageSubtract(ctx->dpy, ctx->damage, None, None);
+        while (XPending(ctx->dpy) > 0) {
+            XEvent ev;
+            XNextEvent(ctx->dpy, &ev);
+        }
+        clusters[0].x1 = 0;
+        clusters[0].y1 = 0;
+        clusters[0].x2 = ctx->width;
+        clusters[0].y2 = ctx->height;
+        cluster_len = 1;
+    } else if (had_damage) {
+        if (ctx->has_xfixes && ctx->damage_region) {
+            XDamageSubtract(ctx->dpy, ctx->damage, None, ctx->damage_region);
+            int nboxes = 0;
+            XRectangle *boxes = XFixesFetchRegion(ctx->dpy, ctx->damage_region, &nboxes);
+            if (boxes && nboxes > 0) {
+                const int merge_pad = 32;
+                int overflowed = 0;
+                int union_x1 = ctx->width, union_y1 = ctx->height, union_x2 = 0, union_y2 = 0;
+
+                for (int i = 0; i < nboxes; ++i) {
+                    int bx1 = boxes[i].x;
+                    int by1 = boxes[i].y;
+                    int bx2 = bx1 + (int)boxes[i].width;
+                    int by2 = by1 + (int)boxes[i].height;
+                    if (bx1 < 0) bx1 = 0;
+                    if (by1 < 0) by1 = 0;
+                    if (bx2 > ctx->width) bx2 = ctx->width;
+                    if (by2 > ctx->height) by2 = ctx->height;
+                    if (bx2 <= bx1 || by2 <= by1) continue;
+
+                    if (bx1 < union_x1) union_x1 = bx1;
+                    if (by1 < union_y1) union_y1 = by1;
+                    if (bx2 > union_x2) union_x2 = bx2;
+                    if (by2 > union_y2) union_y2 = by2;
+
+                    if (overflowed) continue;
+
+                    int merged = 0;
+                    for (int c = 0; c < cluster_len; ++c) {
+                        if (bx1 <= clusters[c].x2 + merge_pad &&
+                            bx2 + merge_pad >= clusters[c].x1 &&
+                            by1 <= clusters[c].y2 + merge_pad &&
+                            by2 + merge_pad >= clusters[c].y1) {
+                            if (bx1 < clusters[c].x1) clusters[c].x1 = bx1;
+                            if (by1 < clusters[c].y1) clusters[c].y1 = by1;
+                            if (bx2 > clusters[c].x2) clusters[c].x2 = bx2;
+                            if (by2 > clusters[c].y2) clusters[c].y2 = by2;
+                            merged = 1;
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        if (cluster_len < cluster_cap) {
+                            clusters[cluster_len].x1 = bx1;
+                            clusters[cluster_len].y1 = by1;
+                            clusters[cluster_len].x2 = bx2;
+                            clusters[cluster_len].y2 = by2;
+                            cluster_len++;
+                        } else {
+                            overflowed = 1;
+                        }
+                    }
+                }
+                XFree(boxes);
+
+                if (overflowed && union_x2 > union_x1 && union_y2 > union_y1) {
+                    clusters[0].x1 = union_x1;
+                    clusters[0].y1 = union_y1;
+                    clusters[0].x2 = union_x2;
+                    clusters[0].y2 = union_y2;
+                    cluster_len = 1;
+                } else if (cluster_len > 1) {
+                    /* Transitive merge pass ensures zero pairwise overlaps among returned clusters */
+                    int merged_any = 1;
+                    while (merged_any && cluster_len > 1) {
+                        merged_any = 0;
+                        for (int a = 0; a < cluster_len && !merged_any; ++a) {
+                            for (int b = a + 1; b < cluster_len; ++b) {
+                                if (clusters[a].x1 <= clusters[b].x2 + merge_pad &&
+                                    clusters[a].x2 + merge_pad >= clusters[b].x1 &&
+                                    clusters[a].y1 <= clusters[b].y2 + merge_pad &&
+                                    clusters[a].y2 + merge_pad >= clusters[b].y1) {
+                                    if (clusters[b].x1 < clusters[a].x1) clusters[a].x1 = clusters[b].x1;
+                                    if (clusters[b].y1 < clusters[a].y1) clusters[a].y1 = clusters[b].y1;
+                                    if (clusters[b].x2 > clusters[a].x2) clusters[a].x2 = clusters[b].x2;
+                                    if (clusters[b].y2 > clusters[a].y2) clusters[a].y2 = clusters[b].y2;
+                                    clusters[b] = clusters[cluster_len - 1];
+                                    cluster_len--;
+                                    merged_any = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    uint64_t total_area = 0;
+                    for (int c = 0; c < cluster_len; ++c) {
+                        total_area += (uint64_t)(clusters[c].x2 - clusters[c].x1) *
+                                      (uint64_t)(clusters[c].y2 - clusters[c].y1);
+                    }
+                    uint64_t screen_area = (uint64_t)ctx->width * (uint64_t)ctx->height;
+                    if (total_area > screen_area && union_x2 > union_x1 && union_y2 > union_y1) {
+                        clusters[0].x1 = union_x1;
+                        clusters[0].y1 = union_y1;
+                        clusters[0].x2 = union_x2;
+                        clusters[0].y2 = union_y2;
+                        cluster_len = 1;
+                    }
+                }
+            } else if (boxes) {
+                XFree(boxes);
+            }
+        } else {
+            XDamageSubtract(ctx->dpy, ctx->damage, None, None);
+            clusters[0].x1 = 0;
+            clusters[0].y1 = 0;
+            clusters[0].x2 = ctx->width;
+            clusters[0].y2 = ctx->height;
+            cluster_len = 1;
+        }
+    }
+
+    if (cluster_len == 0) {
+        *out_rect_count = 0;
+        *out_is_full = 0;
+        return 0;
+    }
+
+    if (!XShmGetImage(ctx->dpy, ctx->root, ctx->ximg, 0, 0, AllPlanes)) {
+        return -2;
+    }
+
+    if (cluster_len == 1 &&
+        clusters[0].x1 == 0 &&
+        clusters[0].y1 == 0 &&
+        clusters[0].x2 == ctx->width &&
+        clusters[0].y2 == ctx->height) {
+        is_full = 1;
+    }
+
+    for (int c = 0; c < cluster_len; ++c) {
+        convert_bgra_rect_to_rgba(
+            ctx,
+            out_rgba,
+            clusters[c].x1,
+            clusters[c].y1,
+            clusters[c].x2,
+            clusters[c].y2
+        );
+        out_rects_xywh[c * 4 + 0] = (uint16_t)clusters[c].x1;
+        out_rects_xywh[c * 4 + 1] = (uint16_t)clusters[c].y1;
+        out_rects_xywh[c * 4 + 2] = (uint16_t)(clusters[c].x2 - clusters[c].x1);
+        out_rects_xywh[c * 4 + 3] = (uint16_t)(clusters[c].y2 - clusters[c].y1);
+    }
+
+    *out_rect_count = cluster_len;
+    *out_is_full = is_full;
+    return 1;
 }
 
 int bdr_x11_cap_poll(
@@ -147,96 +395,30 @@ int bdr_x11_cap_poll(
     int *rw,
     int *rh
 ) {
-    if (!handle || !out_rgba || !rx || !ry || !rw || !rh) {
+    if (!rx || !ry || !rw || !rh) {
         return -1;
     }
-    BdrX11Cap *ctx = (BdrX11Cap *)handle;
-    size_t needed = (size_t)ctx->width * (size_t)ctx->height * 4;
-    if (out_cap < needed) {
-        return -1;
+    uint16_t rects[16 * 4];
+    int count = 0;
+    int is_full = 0;
+    int rc = bdr_x11_cap_poll_rects(handle, force_full, out_rgba, out_cap, rects, 16, &count, &is_full);
+    if (rc <= 0 || count <= 0) {
+        return rc;
     }
-
-    int min_x = ctx->width;
-    int min_y = ctx->height;
-    int max_x = 0;
-    int max_y = 0;
-    int had_damage = 0;
-
-    while (XPending(ctx->dpy) > 0) {
-        XEvent ev;
-        XNextEvent(ctx->dpy, &ev);
-        if (ev.type == ctx->damage_event_base + XDamageNotify) {
-            XDamageNotifyEvent *dev = (XDamageNotifyEvent *)&ev;
-            int x1 = dev->area.x;
-            int y1 = dev->area.y;
-            int x2 = x1 + (int)dev->area.width;
-            int y2 = y1 + (int)dev->area.height;
-            if (x1 < 0) x1 = 0;
-            if (y1 < 0) y1 = 0;
-            if (x2 > ctx->width) x2 = ctx->width;
-            if (y2 > ctx->height) y2 = ctx->height;
-            if (x2 > x1 && y2 > y1) {
-                if (x1 < min_x) min_x = x1;
-                if (y1 < min_y) min_y = y1;
-                if (x2 > max_x) max_x = x2;
-                if (y2 > max_y) max_y = y2;
-                had_damage = 1;
-            }
-        }
+    int min_x = rects[0];
+    int min_y = rects[1];
+    int max_x = min_x + rects[2];
+    int max_y = min_y + rects[3];
+    for (int i = 1; i < count; ++i) {
+        int x1 = rects[i * 4 + 0];
+        int y1 = rects[i * 4 + 1];
+        int x2 = x1 + rects[i * 4 + 2];
+        int y2 = y1 + rects[i * 4 + 3];
+        if (x1 < min_x) min_x = x1;
+        if (y1 < min_y) min_y = y1;
+        if (x2 > max_x) max_x = x2;
+        if (y2 > max_y) max_y = y2;
     }
-
-    if (had_damage) {
-        XDamageSubtract(ctx->dpy, ctx->damage, None, None);
-    }
-
-    if (!ctx->initial_sent || force_full) {
-        ctx->initial_sent = 1;
-        min_x = 0;
-        min_y = 0;
-        max_x = ctx->width;
-        max_y = ctx->height;
-        had_damage = 1;
-        XDamageSubtract(ctx->dpy, ctx->damage, None, None);
-        /* Drain any synthetic damage events queued before initial snapshot */
-        while (XPending(ctx->dpy) > 0) {
-            XEvent ev;
-            XNextEvent(ctx->dpy, &ev);
-        }
-    }
-
-    if (!had_damage) {
-        return 0;
-    }
-
-    if (!XShmGetImage(ctx->dpy, ctx->root, ctx->ximg, 0, 0, AllPlanes)) {
-        return -2;
-    }
-
-    int bpp = ctx->ximg->bits_per_pixel;
-    int stride = ctx->ximg->bytes_per_line;
-    const uint8_t *src = (const uint8_t *)ctx->ximg->data;
-
-    for (int y = 0; y < ctx->height; ++y) {
-        const uint8_t *srow = src + (size_t)y * (size_t)stride;
-        uint8_t *drow = out_rgba + (size_t)y * (size_t)ctx->width * 4;
-        if (bpp == 32) {
-            for (int x = 0; x < ctx->width; ++x) {
-                drow[x * 4 + 0] = srow[x * 4 + 2]; /* R */
-                drow[x * 4 + 1] = srow[x * 4 + 1]; /* G */
-                drow[x * 4 + 2] = srow[x * 4 + 0]; /* B */
-                drow[x * 4 + 3] = 255;
-            }
-        } else {
-            for (int x = 0; x < ctx->width; ++x) {
-                unsigned long px = XGetPixel(ctx->ximg, x, y);
-                drow[x * 4 + 0] = (uint8_t)((px >> 16) & 0xFF);
-                drow[x * 4 + 1] = (uint8_t)((px >> 8) & 0xFF);
-                drow[x * 4 + 2] = (uint8_t)(px & 0xFF);
-                drow[x * 4 + 3] = 255;
-            }
-        }
-    }
-
     *rx = min_x;
     *ry = min_y;
     *rw = max_x - min_x;
@@ -250,6 +432,9 @@ void bdr_x11_cap_close(void *handle) {
     }
     BdrX11Cap *ctx = (BdrX11Cap *)handle;
     if (ctx->dpy) {
+        if (ctx->damage_region) {
+            XFixesDestroyRegion(ctx->dpy, ctx->damage_region);
+        }
         if (ctx->damage) {
             XDamageDestroy(ctx->dpy, ctx->damage);
         }

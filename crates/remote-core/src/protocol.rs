@@ -124,8 +124,10 @@ pub mod clipboard_msg {
 }
 
 pub const MAX_CLIPBOARD_UTF8_BYTES: usize = 256 * 1024;
+pub const MAX_TYPE_TEXT_BYTES: usize = 4096;
+pub const MAX_KEY_TAP_MODIFIERS: usize = 8;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum InputEvent {
     Move {
@@ -144,6 +146,14 @@ pub enum InputEvent {
     Key {
         keysym: u32,
         pressed: bool,
+    },
+    KeyTap {
+        keysym: u32,
+        #[serde(default)]
+        modifiers: Vec<u32>,
+    },
+    TypeText {
+        text: String,
     },
 }
 

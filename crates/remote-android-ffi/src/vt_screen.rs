@@ -757,9 +757,11 @@ impl VtScreen {
                                 continue;
                             }
                         } else if mode == 2 {
-                            if let (Some(&r), Some(&g), Some(&b)) =
-                                (params.get(idx + 2), params.get(idx + 3), params.get(idx + 4))
-                            {
+                            if let (Some(&r), Some(&g), Some(&b)) = (
+                                params.get(idx + 2),
+                                params.get(idx + 3),
+                                params.get(idx + 4),
+                            ) {
                                 let argb = 0xFF00_0000
                                     | (u32::from(r & 0xFF) << 16)
                                     | (u32::from(g & 0xFF) << 8)

@@ -3,18 +3,22 @@
 
 package org.banyux.desktopremote.ui
 
-import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.Context
+import android.text.InputType
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
-import android.widget.FrameLayout
+import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.banyux.desktopremote.bridge.NativeBridge
+import org.banyux.desktopremote.input.DesktopInputFormatter
 import org.banyux.desktopremote.input.RemoteInputCommand
 import org.banyux.desktopremote.input.TouchMode
 import org.banyux.desktopremote.service.RemoteSessionService
@@ -23,7 +27,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 class DesktopFragment(private val activity: MainActivity) {
 
-    val rootView = FrameLayout(activity).apply {
+    val rootView = LinearLayout(activity).apply {
+        orientation = LinearLayout.VERTICAL
         setBackgroundColor(StitchTheme.BG_CANVAS)
     }
 
@@ -32,12 +37,15 @@ class DesktopFragment(private val activity: MainActivity) {
     private val streamSerialExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "bdr-desktop-serial")
     }
+    private val inputSerialExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "bdr-input-fifo")
+    }
     private val streamGeneration = AtomicLong(0L)
 
     private val desktopView = RemoteDesktopView(activity) { cmds ->
         val h = RemoteSessionService.activeHandle
         if (h > 0L) {
-            activity.ioExecutor.execute {
+            inputSerialExecutor.execute {
                 for (c in cmds) {
                     runCatching { NativeBridge.sendInputJson(h, c.toProtocolJson()) }
                 }
@@ -45,83 +53,84 @@ class DesktopFragment(private val activity: MainActivity) {
         }
     }
 
-    private val statusLabel: TextView = StitchTheme.bodyText(activity, "Desktop Mode", sizeSp = 12f, mono = true).apply {
-        setTextColor(StitchTheme.ACCENT_CYAN)
-    }
+    private val statusLabel: TextView =
+        StitchTheme.bodyText(activity, "Desktop", sizeSp = 11.5f, mono = true).apply {
+            setTextColor(StitchTheme.ACCENT_CYAN)
+            isSingleLine = true
+        }
 
-    private lateinit var hudExpandedPanel: LinearLayout
-    private lateinit var specialKeysBar: HorizontalScrollView
+    private lateinit var topControlsScroll: HorizontalScrollView
+    private lateinit var fullscreenBtn: Button
     private lateinit var touchModeBtn: Button
     private lateinit var codecBtn: Button
     private lateinit var scaleBtn: Button
     private lateinit var viewOnlyBtn: Button
 
+    private lateinit var bottomExpandedBody: LinearLayout
+    private lateinit var bottomCollapsedBar: LinearLayout
+    private lateinit var ctrlStickyBtn: Button
+    private lateinit var altStickyBtn: Button
+    private lateinit var inlineKeyboardInput: EditText
+
+    private var ctrlArmed: Boolean = false
+    private var altArmed: Boolean = false
+
+    // Fast mobile default: 75% (1440x810 on 1080p) @ 30 FPS (100% & 50% remain 1 tap away)
     private var preferredCodecId: Int = 1 // 1 = DirtyTiles, 2 = OpenH264
-    private var preferredScale: Int = 100
-    private var preferredFps: Int = 20
+    private var preferredScale: Int = 75
+    private var preferredFps: Int = 30
 
     init {
         buildLayout()
     }
 
     private fun buildLayout() {
+        val sp4 = StitchTheme.dp(activity, 4)
         val sp6 = StitchTheme.dp(activity, 6)
-        val sp10 = StitchTheme.dp(activity, 10)
+        val sp8 = StitchTheme.dp(activity, 8)
 
-        rootView.addView(
-            desktopView,
-            FrameLayout.LayoutParams(
+        // 1. TOP BAR — Mode & Fullscreen controls stay at the top
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(StitchTheme.BG_SURFACE)
+            setPadding(sp8, sp4, sp8, sp4)
+            layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
-        )
-
-        val hudWrapper = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            background = StitchTheme.roundedBg(
-                activity,
-                0xE60F172A.toInt(),
-                radiusDp = 12,
-                strokeColor = StitchTheme.BG_ELEVATED
-            )
-            setPadding(sp10, sp6, sp10, sp6)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
-            ).apply { setMargins(sp10, sp10, sp10, 0) }
         }
 
-        val topHudRow = LinearLayout(activity).apply {
+        fullscreenBtn = StitchTheme.actionButton(
+            activity,
+            "⛶ Full",
+            StitchTheme.PRIMARY_BLUE,
+            compact = true
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = sp6 }
+            setOnClickListener {
+                activity.setDesktopFullscreen(!activity.isDesktopFullscreen)
+            }
+        }
+        topBar.addView(fullscreenBtn)
+
+        topControlsScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val topRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        statusLabel.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        topHudRow.addView(statusLabel)
 
-        val toggleHudBtn = StitchTheme.actionButton(activity, "HUD ▾", StitchTheme.BG_ELEVATED, compact = true)
-        topHudRow.addView(toggleHudBtn)
-        hudWrapper.addView(topHudRow)
-
-        hudExpandedPanel = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.VISIBLE
-            setPadding(0, sp6, 0, 0)
-        }
-        toggleHudBtn.setOnClickListener {
-            val show = hudExpandedPanel.visibility != View.VISIBLE
-            hudExpandedPanel.visibility = if (show) View.VISIBLE else View.GONE
-            toggleHudBtn.text = if (show) "HUD ▴" else "HUD ▾"
-        }
-
-        val controlsScroll = HorizontalScrollView(activity).apply {
-            isHorizontalScrollBarEnabled = false
-        }
-        val controlsRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-
-        fun addCtrl(label: String, bg: Int = StitchTheme.BG_ELEVATED, onClick: () -> Unit): Button {
+        fun addTopCtrl(
+            label: String,
+            bg: Int = StitchTheme.BG_ELEVATED,
+            onClick: () -> Unit
+        ): Button {
             val b = StitchTheme.actionButton(activity, label, bg, compact = true).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -129,115 +138,364 @@ class DesktopFragment(private val activity: MainActivity) {
                 ).apply { rightMargin = sp6 }
                 setOnClickListener { onClick() }
             }
-            controlsRow.addView(b)
+            topRow.addView(b)
             return b
         }
 
-        touchModeBtn = addCtrl("Mode: Trackpad", StitchTheme.PRIMARY_BLUE) {
+        touchModeBtn = addTopCtrl("Trackpad", StitchTheme.PRIMARY_BLUE) {
             desktopView.gestureEngine.mode =
                 if (desktopView.gestureEngine.mode == TouchMode.VIRTUAL_TRACKPAD) {
                     TouchMode.DIRECT_TOUCH
                 } else {
                     TouchMode.VIRTUAL_TRACKPAD
                 }
-            touchModeBtn.text = if (desktopView.gestureEngine.mode == TouchMode.VIRTUAL_TRACKPAD) {
-                "Mode: Trackpad"
-            } else {
-                "Mode: Direct"
-            }
+            touchModeBtn.text =
+                if (desktopView.gestureEngine.mode == TouchMode.VIRTUAL_TRACKPAD) {
+                    "Trackpad"
+                } else {
+                    "Direct"
+                }
         }
 
-        addCtrl("Ketik Teks", StitchTheme.PRIMARY_BLUE) { showTypeTextDialog() }
-
-        addCtrl("Keys") {
-            specialKeysBar.visibility =
-                if (specialKeysBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }
-
-        codecBtn = addCtrl("Codec: DirtyTiles") {
-            preferredCodecId = if (preferredCodecId == 1) 2 else 1
-            codecBtn.text = if (preferredCodecId == 1) "Codec: DirtyTiles" else "Codec: H.264"
-            restartStreamWithNewSettings()
-        }
-
-        scaleBtn = addCtrl("Scale: 100%") {
+        scaleBtn = addTopCtrl("75%") {
             preferredScale = when (preferredScale) {
-                100 -> 75
-                75 -> 50
-                else -> 100
+                75 -> 100
+                100 -> 50
+                else -> 75
             }
-            scaleBtn.text = "Scale: $preferredScale%"
+            scaleBtn.text = "$preferredScale%"
             restartStreamWithNewSettings()
         }
 
-        viewOnlyBtn = addCtrl("Input: ON") {
+        codecBtn = addTopCtrl("DirtyTiles") {
+            preferredCodecId = if (preferredCodecId == 1) 2 else 1
+            codecBtn.text = if (preferredCodecId == 1) "DirtyTiles" else "H.264"
+            restartStreamWithNewSettings()
+        }
+
+        viewOnlyBtn = addTopCtrl("Input: ON") {
             desktopView.viewOnly = !desktopView.viewOnly
             viewOnlyBtn.text = if (desktopView.viewOnly) "View-Only" else "Input: ON"
         }
 
-        addCtrl("Push Clip") { pushLocalClipboardToHost() }
-        addCtrl("1:1") { desktopView.resetZoom() }
-        addCtrl("Putus", StitchTheme.DANGER_RED) { activity.disconnectCurrentSession() }
+        addTopCtrl("1:1") { desktopView.resetZoom() }
+        addTopCtrl("Clip") { pushLocalClipboardToHost() }
+        addTopCtrl("Putus", StitchTheme.DANGER_RED) { activity.disconnectCurrentSession() }
 
-        controlsScroll.addView(controlsRow)
-        hudExpandedPanel.addView(controlsScroll)
+        statusLabel.setPadding(sp4, 0, sp6, 0)
+        topRow.addView(statusLabel)
 
-        specialKeysBar = HorizontalScrollView(activity).apply {
+        topControlsScroll.addView(topRow)
+        topBar.addView(topControlsScroll)
+
+        val topCollapseSpacer = View(activity).apply {
             visibility = View.GONE
-            isHorizontalScrollBarEnabled = false
-            setPadding(0, sp6, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
-        val keysRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val specialKeys = listOf(
-            "Super" to { tapKeysym(0xFFEBL) },
-            "Esc" to { tapKeysym(0xFF1BL) },
-            "Tab" to { tapKeysym(0xFF09L) },
-            "Enter" to { tapKeysym(0xFF0DL) },
-            "Bksp" to { tapKeysym(0xFF08L) },
-            "Alt+Tab" to { tapModifiedKeysym(0xFFE9L, 0xFF09L) },
-            "Ctrl+C" to { tapModifiedKeysym(0xFFE3L, 'c'.code.toLong()) },
-            "Ctrl+V" to { tapModifiedKeysym(0xFFE3L, 'v'.code.toLong()) },
-            "F1" to { tapKeysym(0xFFBEL) },
-            "F2" to { tapKeysym(0xFFBFL) },
-            "F3" to { tapKeysym(0xFFC0L) },
-            "F4" to { tapKeysym(0xFFC1L) },
-            "F5" to { tapKeysym(0xFFC2L) },
-            "F11" to { tapKeysym(0xFFC8L) },
-            "F12" to { tapKeysym(0xFFC9L) }
+        topBar.addView(topCollapseSpacer)
+
+        val toggleTopBtn = StitchTheme.actionButton(
+            activity,
+            "▴",
+            StitchTheme.BG_ELEVATED,
+            compact = true
         )
+        toggleTopBtn.setOnClickListener {
+            val expand = topControlsScroll.visibility != View.VISIBLE
+            topControlsScroll.visibility = if (expand) View.VISIBLE else View.GONE
+            topCollapseSpacer.visibility = if (expand) View.GONE else View.VISIBLE
+            toggleTopBtn.text = if (expand) "▴" else "▾"
+        }
+        topBar.addView(toggleTopBtn)
+        rootView.addView(topBar)
+
+        // 2. MIDDLE CANVAS — Remote Desktop Screen (takes all middle space, never covered by modal dialogs)
+        rootView.addView(
+            desktopView,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+
+        // 3. PERMANENT BOTTOM DOCK — Keys Row + Direct Inline Keyboard Row (Portrait & Landscape, Full & Normal)
+        val bottomDock = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(StitchTheme.BG_SURFACE)
+            setPadding(sp6, sp4, sp6, sp6)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        bottomExpandedBody = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.VISIBLE
+        }
+
+        // Row 1: Keys horizontal bar (with sticky CTRL/ALT modifiers + full navigation & function keys)
+        val keysScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 0, 0, sp4)
+        }
+        val keysRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        ctrlStickyBtn = StitchTheme.actionButton(
+            activity,
+            "CTRL",
+            StitchTheme.BG_ELEVATED,
+            compact = true
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = sp4 }
+            setOnClickListener {
+                ctrlArmed = !ctrlArmed
+                refreshModifierButtons()
+            }
+        }
+        keysRow.addView(ctrlStickyBtn)
+
+        altStickyBtn = StitchTheme.actionButton(
+            activity,
+            "ALT",
+            StitchTheme.BG_ELEVATED,
+            compact = true
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = sp6 }
+            setOnClickListener {
+                altArmed = !altArmed
+                refreshModifierButtons()
+            }
+        }
+        keysRow.addView(altStickyBtn)
+
+        val specialKeys: List<Pair<String, () -> Unit>> = listOf(
+            "Esc" to { sendAtomicKeyTap(0xFF1BL) },
+            "Tab" to { sendAtomicKeyTap(0xFF09L) },
+            "Super" to { sendAtomicKeyTap(0xFFEBL) },
+            "Alt+Tab" to { sendAtomicKeyTap(0xFF09L, listOf(0xFFE9L)) },
+            "Ctrl+C" to { sendAtomicKeyTap('c'.code.toLong(), listOf(0xFFE3L)) },
+            "Ctrl+V" to { sendAtomicKeyTap('v'.code.toLong(), listOf(0xFFE3L)) },
+            "Ctrl+Z" to { sendAtomicKeyTap('z'.code.toLong(), listOf(0xFFE3L)) },
+            "←" to { sendAtomicKeyTap(0xFF51L) },
+            "↓" to { sendAtomicKeyTap(0xFF54L) },
+            "↑" to { sendAtomicKeyTap(0xFF52L) },
+            "→" to { sendAtomicKeyTap(0xFF53L) },
+            "Bksp" to { sendAtomicKeyTap(0xFF08L) },
+            "Del" to { sendAtomicKeyTap(0xFFFFL) },
+            "Home" to { sendAtomicKeyTap(0xFF50L) },
+            "End" to { sendAtomicKeyTap(0xFF57L) },
+            "F1" to { sendAtomicKeyTap(0xFFBEL) },
+            "F2" to { sendAtomicKeyTap(0xFFBFL) },
+            "F3" to { sendAtomicKeyTap(0xFFC0L) },
+            "F4" to { sendAtomicKeyTap(0xFFC1L) },
+            "F5" to { sendAtomicKeyTap(0xFFC2L) },
+            "F11" to { sendAtomicKeyTap(0xFFC8L) },
+            "F12" to { sendAtomicKeyTap(0xFFC9L) }
+        )
+
         for ((label, action) in specialKeys) {
-            val kb = StitchTheme.actionButton(activity, label, StitchTheme.BG_CANVAS, compact = true).apply {
+            val kb = StitchTheme.actionButton(
+                activity,
+                label,
+                StitchTheme.BG_CANVAS,
+                compact = true
+            ).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = sp6 }
+                ).apply { rightMargin = sp4 }
                 setOnClickListener { action() }
             }
             keysRow.addView(kb)
         }
-        specialKeysBar.addView(keysRow)
-        hudExpandedPanel.addView(specialKeysBar)
+        keysScroll.addView(keysRow)
+        bottomExpandedBody.addView(keysScroll)
 
-        hudWrapper.addView(hudExpandedPanel)
-        rootView.addView(hudWrapper)
+        // Row 2: Direct Inline Keyboard Column (Kolom Keyboard Langsung + Kirim + ↵ + ▾)
+        val inputRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        inlineKeyboardInput = StitchTheme.inputField(
+            activity,
+            "Ketik langsung ke desktop..."
+        ).apply {
+            val padH = StitchTheme.dp(activity, 10)
+            val padV = StitchTheme.dp(activity, 7)
+            setPadding(padH, padV, padH, padV)
+            inputType = InputType.TYPE_CLASS_TEXT
+            // IME_FLAG_NO_EXTRACT_UI prevents Landscape soft keyboard from hijacking the entire screen!
+            imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply { rightMargin = sp6 }
+
+            setOnEditorActionListener { _, actionId, event ->
+                val isEnterKey = event != null &&
+                    event.keyCode == KeyEvent.KEYCODE_ENTER &&
+                    event.action == KeyEvent.ACTION_DOWN
+                if (actionId == EditorInfo.IME_ACTION_SEND ||
+                    actionId == EditorInfo.IME_ACTION_DONE ||
+                    actionId == EditorInfo.IME_ACTION_GO ||
+                    isEnterKey
+                ) {
+                    submitInlineText(appendEnter = true)
+                    true
+                } else {
+                    false
+                }
+            }
+
+            setOnKeyListener { _, keyCode, event ->
+                if (event.action == KeyEvent.ACTION_DOWN &&
+                    keyCode == KeyEvent.KEYCODE_DEL &&
+                    text.isNullOrEmpty()
+                ) {
+                    sendAtomicKeyTap(0xFF08L)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        inputRow.addView(inlineKeyboardInput)
+
+        val sendPlainBtn = StitchTheme.actionButton(
+            activity,
+            "Kirim",
+            StitchTheme.PRIMARY_BLUE,
+            compact = true
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = sp4 }
+            setOnClickListener { submitInlineText(appendEnter = false) }
+        }
+        inputRow.addView(sendPlainBtn)
+
+        val sendEnterBtn = StitchTheme.actionButton(
+            activity,
+            "↵",
+            StitchTheme.BG_ELEVATED,
+            compact = true
+        ).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = sp4 }
+            setOnClickListener { submitInlineText(appendEnter = true) }
+        }
+        inputRow.addView(sendEnterBtn)
+
+        val foldBottomBtn = StitchTheme.actionButton(
+            activity,
+            "▾",
+            StitchTheme.BG_ELEVATED,
+            compact = true
+        ).apply {
+            setOnClickListener { setBottomDockExpanded(false) }
+        }
+        inputRow.addView(foldBottomBtn)
+
+        bottomExpandedBody.addView(inputRow)
+        bottomDock.addView(bottomExpandedBody)
+
+        // Slim folded bottom bar so user can optionally hide keyboard dock when watching full video
+        bottomCollapsedBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        val expandBottomBtn = StitchTheme.actionButton(
+            activity,
+            "⌨ Keys & Keyboard ▴",
+            StitchTheme.BG_ELEVATED,
+            compact = true
+        ).apply {
+            setOnClickListener { setBottomDockExpanded(true) }
+        }
+        bottomCollapsedBar.addView(expandBottomBtn)
+        bottomDock.addView(bottomCollapsedBar)
+
+        rootView.addView(bottomDock)
+    }
+
+    private fun setBottomDockExpanded(expanded: Boolean) {
+        bottomExpandedBody.visibility = if (expanded) View.VISIBLE else View.GONE
+        bottomCollapsedBar.visibility = if (expanded) View.GONE else View.VISIBLE
+        if (!expanded) {
+            hideSoftIme()
+        }
+    }
+
+    private fun hideSoftIme() {
+        val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(inlineKeyboardInput.windowToken, 0)
+    }
+
+    fun syncFullscreenButtonLabel() {
+        if (::fullscreenBtn.isInitialized) {
+            fullscreenBtn.text = if (activity.isDesktopFullscreen) "⛶ Normal" else "⛶ Full"
+        }
+    }
+
+    private fun refreshModifierButtons() {
+        ctrlStickyBtn.background = StitchTheme.roundedBg(
+            activity,
+            if (ctrlArmed) StitchTheme.PRIMARY_BLUE else StitchTheme.BG_ELEVATED,
+            radiusDp = 8
+        )
+        altStickyBtn.background = StitchTheme.roundedBg(
+            activity,
+            if (altArmed) StitchTheme.PRIMARY_BLUE else StitchTheme.BG_ELEVATED,
+            radiusDp = 8
+        )
+    }
+
+    private fun consumeArmedModifiers(): List<Long> {
+        if (!ctrlArmed && !altArmed) return emptyList()
+        val mods = mutableListOf<Long>()
+        if (ctrlArmed) mods.add(0xFFE3L)
+        if (altArmed) mods.add(0xFFE9L)
+        ctrlArmed = false
+        altArmed = false
+        activity.uiHandler.post { refreshModifierButtons() }
+        return mods
     }
 
     fun onHostStart() {
+        syncFullscreenButtonLabel()
         val h = RemoteSessionService.activeHandle
         if (h <= 0L) {
-            statusLabel.text = "Belum terhubung — pilih laptop di tab Devices"
+            statusLabel.text = "Belum terhubung"
             return
         }
         startStreamInternal(h)
     }
 
     fun onHostStop() {
+        hideSoftIme()
         stopStreamInternal()
     }
 
     fun releaseAll() {
-        stopStreamInternal()
-        desktopView.releaseBitmaps()
+        hideSoftIme()
+        stopStreamInternal(clearBitmapsAfterStop = true)
     }
 
     private fun restartStreamWithNewSettings() {
@@ -251,10 +509,8 @@ class DesktopFragment(private val activity: MainActivity) {
         val reqCodec = preferredCodecId
         val reqFps = preferredFps
         val reqScale = preferredScale
-        statusLabel.text = "Memulai Desktop Stream..."
+        statusLabel.text = "Memulai..."
 
-        // Serialized single-thread executor guarantees any prior pump loop exits, calls stopDesktopStream,
-        // and releases H264SurfaceDecoder BEFORE the new stream opens!
         streamSerialExecutor.execute {
             if (streamGeneration.get() != myGen) return@execute
             NativeBridge.stopDesktopStream(handle)
@@ -268,58 +524,96 @@ class DesktopFragment(private val activity: MainActivity) {
                     if (!NativeBridge.isSessionAlive(handle)) {
                         activity.disconnectCurrentSession()
                     } else {
-                        statusLabel.text = "Desktop gagal: ${err.message}"
+                        statusLabel.text = "Gagal: ${err.message}"
                     }
                 }
                 return@execute
             }
 
+            var streamW = info.width.coerceAtLeast(1)
+            var streamH = info.height.coerceAtLeast(1)
+            val negotiatedCodec = info.codecId
+
             activity.uiHandler.post {
                 if (streamGeneration.get() == myGen) {
-                    desktopView.configureStreamGeometry(info.width, info.height, info.codecId)
-                    val codecName = if (info.codecId == 1) "DirtyTiles" else "H.264 HW"
-                    statusLabel.text =
-                        "${RemoteSessionService.activeHostName} • ${info.width}x${info.height} ($codecName)"
+                    desktopView.configureStreamGeometry(streamW, streamH, negotiatedCodec)
+                    statusLabel.text = "${streamW}x${streamH}"
                 }
             }
 
             try {
                 while (streamGeneration.get() == myGen && RemoteSessionService.activeHandle == handle) {
-                    val pollRes = runCatching { NativeBridge.pollDesktopFrame(handle) }
-                    if (pollRes.isFailure) {
+                    val waitRes = runCatching { NativeBridge.waitForDesktopPacket(handle, 35) }
+                    if (waitRes.isFailure) {
                         if (!NativeBridge.isSessionAlive(handle)) {
                             activity.uiHandler.post { activity.disconnectCurrentSession() }
                             break
                         }
-                        Thread.sleep(16L)
                         continue
                     }
-
-                    val frame = pollRes.getOrNull()
-                    if (frame == null || frame.size < 8) {
+                    if (waitRes.getOrDefault(false) == false) {
                         if (!NativeBridge.isSessionAlive(handle)) {
                             activity.uiHandler.post { activity.disconnectCurrentSession() }
                             break
                         }
-                        Thread.sleep(10L)
                         continue
                     }
 
-                    val codec = frame[0].toInt() and 0xFF
-                    val isKeyframe = (frame[1].toInt() and 0xFF) != 0
-                    val fw = ((frame[2].toInt() and 0xFF) shl 8) or (frame[3].toInt() and 0xFF)
-                    val fh = ((frame[4].toInt() and 0xFF) shl 8) or (frame[5].toInt() and 0xFF)
-
-                    if (codec == 1) {
-                        desktopView.updateDirtyTilesRgba(fw, fh, frame, headerOffset = 8)
-                    } else if (codec == 2) {
-                        val surface = desktopView.availableSurface
-                        val ready = surface != null && surface.isValid &&
-                            h264Decoder.ensureConfigured(surface, fw, fh)
-                        val batch = h264Latch.onIncomingH264Packet(frame, isKeyframe, ready)
-                        for (pkt in batch) {
-                            val kf = (pkt[1].toInt() and 0xFF) != 0
-                            h264Decoder.decodeAnnexBNal(pkt, 8, pkt.size - 8, kf)
+                    if (negotiatedCodec == 1) {
+                        val bmp = desktopView.obtainOrResizeTileBitmap(streamW, streamH)
+                        val pollRes = runCatching {
+                            NativeBridge.pollDirtyTilesBitmap(handle, bmp, 0)
+                        }
+                        if (pollRes.isFailure) {
+                            if (!NativeBridge.isSessionAlive(handle)) {
+                                activity.uiHandler.post { activity.disconnectCurrentSession() }
+                                break
+                            }
+                            continue
+                        }
+                        val rc = pollRes.getOrDefault(0)
+                        if (rc == 1) {
+                            desktopView.notifyDirtyBitmapUpdated()
+                        } else if (rc == -2) {
+                            // Dynamic host resolution change: compositor already holds new dimensions!
+                            val (fw, fh) = runCatching {
+                                NativeBridge.getCanvasDimensions(handle)
+                            }.getOrDefault(0 to 0)
+                            if (fw > 0 && fh > 0) {
+                                streamW = fw
+                                streamH = fh
+                                val resizedBmp = desktopView.obtainOrResizeTileBitmap(fw, fh)
+                                val syncRc = runCatching {
+                                    NativeBridge.syncCanvasToBitmap(handle, resizedBmp)
+                                }.getOrDefault(0)
+                                activity.uiHandler.post {
+                                    if (streamGeneration.get() == myGen) {
+                                        desktopView.configureStreamGeometry(fw, fh, 1)
+                                        statusLabel.text = "${fw}x${fh}"
+                                    }
+                                }
+                                if (syncRc == 1) {
+                                    desktopView.notifyDirtyBitmapUpdated()
+                                }
+                            }
+                        }
+                    } else {
+                        // Drain all arrived H.264 NAL frames immediately without 10ms polling sleep
+                        while (streamGeneration.get() == myGen) {
+                            val frame = runCatching { NativeBridge.pollDesktopFrame(handle) }.getOrNull()
+                                ?: break
+                            if (frame.size < 8) continue
+                            val isKeyframe = (frame[1].toInt() and 0xFF) != 0
+                            val fw = ((frame[2].toInt() and 0xFF) shl 8) or (frame[3].toInt() and 0xFF)
+                            val fh = ((frame[4].toInt() and 0xFF) shl 8) or (frame[5].toInt() and 0xFF)
+                            val surface = desktopView.availableSurface
+                            val ready = surface != null && surface.isValid &&
+                                h264Decoder.ensureConfigured(surface, fw, fh)
+                            val batch = h264Latch.onIncomingH264Packet(frame, isKeyframe, ready)
+                            for (pkt in batch) {
+                                val kf = (pkt[1].toInt() and 0xFF) != 0
+                                h264Decoder.decodeAnnexBNal(pkt, 8, pkt.size - 8, kf)
+                            }
                         }
                     }
                 }
@@ -333,7 +627,7 @@ class DesktopFragment(private val activity: MainActivity) {
         }
     }
 
-    private fun stopStreamInternal() {
+    private fun stopStreamInternal(clearBitmapsAfterStop: Boolean = false) {
         streamGeneration.incrementAndGet()
         val h = RemoteSessionService.activeHandle
         streamSerialExecutor.execute {
@@ -342,73 +636,40 @@ class DesktopFragment(private val activity: MainActivity) {
             }
             h264Decoder.release()
             h264Latch.reset()
-        }
-    }
-
-    private fun showTypeTextDialog() {
-        val input = StitchTheme.inputField(activity, "Ketik teks / perintah untuk dikirim ke desktop...")
-        AlertDialog.Builder(activity)
-            .setTitle("Kirim Ketikan ke Desktop")
-            .setView(input)
-            .setPositiveButton("Kirim") { _, _ ->
-                sendAsciiOrUnicodeString(input.text.toString(), appendEnter = false)
-            }
-            .setNeutralButton("Kirim + Enter") { _, _ ->
-                sendAsciiOrUnicodeString(input.text.toString(), appendEnter = true)
-            }
-            .setNegativeButton("Batal", null)
-            .show()
-    }
-
-    private fun sendAsciiOrUnicodeString(text: String, appendEnter: Boolean) {
-        if (desktopView.viewOnly) return
-        val h = RemoteSessionService.activeHandle
-        if (h <= 0L) return
-        val shiftedSymbols = "~!@#$%^&*()_+{}|:\"<>?"
-        activity.ioExecutor.execute {
-            for (ch in text) {
-                val cp = ch.code
-                val keysym = when {
-                    ch == '\n' -> 0xFF0DL
-                    cp in 0x20..0x7E -> cp.toLong()
-                    else -> 0x01000000L or cp.toLong()
-                }
-                val needsShift = ch in 'A'..'Z' || shiftedSymbols.indexOf(ch) >= 0
-                if (needsShift) {
-                    sendSingleInput(h, RemoteInputCommand.Key(0xFFE1L, true))
-                }
-                sendSingleInput(h, RemoteInputCommand.Key(keysym, true))
-                sendSingleInput(h, RemoteInputCommand.Key(keysym, false))
-                if (needsShift) {
-                    sendSingleInput(h, RemoteInputCommand.Key(0xFFE1L, false))
-                }
-            }
-            if (appendEnter) {
-                sendSingleInput(h, RemoteInputCommand.Key(0xFF0DL, true))
-                sendSingleInput(h, RemoteInputCommand.Key(0xFF0DL, false))
+            if (clearBitmapsAfterStop) {
+                desktopView.releaseBitmaps()
             }
         }
     }
 
-    private fun tapKeysym(keysym: Long) {
+    private fun submitInlineText(appendEnter: Boolean) {
         if (desktopView.viewOnly) return
         val h = RemoteSessionService.activeHandle
         if (h <= 0L) return
-        activity.ioExecutor.execute {
-            sendSingleInput(h, RemoteInputCommand.Key(keysym, true))
-            sendSingleInput(h, RemoteInputCommand.Key(keysym, false))
+        val raw = inlineKeyboardInput.text?.toString().orEmpty()
+        inlineKeyboardInput.setText("")
+
+        val armedMods = if (raw.isEmpty() && !appendEnter) {
+            emptyList()
+        } else {
+            consumeArmedModifiers()
+        }
+        val cmds = DesktopInputFormatter.resolveInlineSubmitCommands(raw, appendEnter, armedMods)
+        if (cmds.isEmpty()) return
+        inputSerialExecutor.execute {
+            for (cmd in cmds) {
+                sendSingleInput(h, cmd)
+            }
         }
     }
 
-    private fun tapModifiedKeysym(modifierKeysym: Long, mainKeysym: Long) {
+    private fun sendAtomicKeyTap(keysym: Long, explicitMods: List<Long> = emptyList()) {
         if (desktopView.viewOnly) return
         val h = RemoteSessionService.activeHandle
         if (h <= 0L) return
-        activity.ioExecutor.execute {
-            sendSingleInput(h, RemoteInputCommand.Key(modifierKeysym, true))
-            sendSingleInput(h, RemoteInputCommand.Key(mainKeysym, true))
-            sendSingleInput(h, RemoteInputCommand.Key(mainKeysym, false))
-            sendSingleInput(h, RemoteInputCommand.Key(modifierKeysym, false))
+        val combinedMods = (consumeArmedModifiers() + explicitMods).distinct()
+        inputSerialExecutor.execute {
+            sendSingleInput(h, RemoteInputCommand.KeyTap(keysym, combinedMods))
         }
     }
 

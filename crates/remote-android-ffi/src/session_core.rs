@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
-use crate::dirty_tiles_android::{AndroidDirtyTilesCompositor, CODEC_DIRTY_TILES, CODEC_OPENH264};
+use crate::dirty_tiles_android::{
+    AndroidDirtyTilesCompositor, DirtyBounds, CODEC_DIRTY_TILES, CODEC_OPENH264,
+};
 use crate::vt_screen::VtScreen;
 use remote_core::backup::{export_bdrkey, import_bdrkey};
 use remote_core::config::KnownHostRecord;
@@ -33,7 +35,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::net::{lookup_host, TcpStream};
 use tokio::runtime::Runtime;
@@ -43,7 +45,8 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
 const STREAM_CHANNEL_CAP: usize = 256;
-const VIDEO_QUEUE_CAP: usize = 64;
+const VIDEO_STREAM_CHANNEL_CAP: usize = 16;
+const VIDEO_QUEUE_CAP: usize = 32;
 const DEFAULT_SCROLLBACK_LINES: usize = 2_000;
 
 type RouteMap = Arc<Mutex<HashMap<u16, mpsc::Sender<RawFrame>>>>;
@@ -76,6 +79,19 @@ pub struct RawVideoPacket {
     pub wire_bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoalescedDirtyFrame {
+    pub width: u32,
+    pub height: u32,
+    pub dirty: DirtyBounds,
+    pub is_keyframe: bool,
+}
+
+struct VideoQueueSync {
+    queue: VecDeque<RawVideoPacket>,
+    closed: bool,
+}
+
 struct ActiveShellState {
     stream_id: u16,
     vt: Arc<Mutex<VtScreen>>,
@@ -88,7 +104,7 @@ struct ActiveVideoState {
     codec_id: u8,
     width: u32,
     height: u32,
-    queue: Arc<Mutex<VecDeque<RawVideoPacket>>>,
+    sync: Arc<(Mutex<VideoQueueSync>, Condvar)>,
     reader_task: JoinHandle<()>,
 }
 
@@ -152,9 +168,7 @@ impl AndroidSessionManager {
     }
 
     fn runtime(&self) -> Result<&Runtime, RemoteError> {
-        self.rt
-            .as_ref()
-            .map_err(|msg| RemoteError::Io(msg.clone()))
+        self.rt.as_ref().map_err(|msg| RemoteError::Io(msg.clone()))
     }
 
     fn get_entry(&self, handle: u64) -> Result<Arc<AndroidSessionEntry>, RemoteError> {
@@ -299,7 +313,8 @@ impl AndroidSessionManager {
 
     pub fn open_shell(&self, handle: u64, cols: u16, rows: u16) -> Result<(), RemoteError> {
         let entry = self.get_entry(handle)?;
-        let perms = PermissionsMask::from_bits_truncate(entry.permissions_bits.load(Ordering::SeqCst));
+        let perms =
+            PermissionsMask::from_bits_truncate(entry.permissions_bits.load(Ordering::SeqCst));
         if !perms.contains(PermissionsMask::SHELL) {
             return Err(RemoteError::PermissionDenied(
                 "Remote Shell permission is not granted on host".to_string(),
@@ -519,7 +534,7 @@ impl AndroidSessionManager {
 
         let entry = self.get_entry(handle)?;
         let sid = entry.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+        let (tx, mut rx) = mpsc::channel(VIDEO_STREAM_CHANNEL_CAP);
         if let Ok(mut g) = entry.video_routes.lock() {
             g.insert(sid, tx);
         }
@@ -576,9 +591,14 @@ impl AndroidSessionManager {
             *comp = AndroidDirtyTilesCompositor::new();
         }
 
-        let queue: Arc<Mutex<VecDeque<RawVideoPacket>>> =
-            Arc::new(Mutex::new(VecDeque::with_capacity(VIDEO_QUEUE_CAP)));
-        let q_rd = Arc::clone(&queue);
+        let sync: Arc<(Mutex<VideoQueueSync>, Condvar)> = Arc::new((
+            Mutex::new(VideoQueueSync {
+                queue: VecDeque::with_capacity(VIDEO_QUEUE_CAP),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let sync_rd = Arc::clone(&sync);
         let routes_rd = Arc::clone(&entry.video_routes);
 
         let reader_task = self.runtime()?.spawn(async move {
@@ -604,18 +624,25 @@ impl AndroidSessionManager {
                             height,
                             wire_bytes: frame.payload,
                         };
-                        if let Ok(mut q) = q_rd.lock() {
+                        if let Ok(mut g) = sync_rd.0.lock() {
                             if is_keyframe {
-                                q.clear();
-                            } else if q.len() >= VIDEO_QUEUE_CAP {
-                                q.pop_front();
+                                g.queue.clear();
+                            } else if (pkt_codec == CODEC_OPENH264 && g.queue.len() >= 8)
+                                || g.queue.len() >= VIDEO_QUEUE_CAP
+                            {
+                                g.queue.pop_front();
                             }
-                            q.push_back(pkt);
+                            g.queue.push_back(pkt);
+                            sync_rd.1.notify_all();
                         }
                     }
                     video_msg::STOP | video_msg::ERROR => break,
                     _ => {}
                 }
+            }
+            if let Ok(mut g) = sync_rd.0.lock() {
+                g.closed = true;
+                sync_rd.1.notify_all();
             }
             if let Ok(mut g) = routes_rd.lock() {
                 g.remove(&sid);
@@ -631,7 +658,7 @@ impl AndroidSessionManager {
             codec_id: started.codec_id,
             width: started.width,
             height: started.height,
-            queue,
+            sync,
             reader_task,
         });
         Ok((started.width, started.height, started.codec_id))
@@ -647,6 +674,10 @@ impl AndroidSessionManager {
             vg.take()
         };
         if let Some(st) = old {
+            if let Ok(mut g) = st.sync.0.lock() {
+                g.closed = true;
+                st.sync.1.notify_all();
+            }
             st.reader_task.abort();
             if let Ok(mut g) = entry.video_routes.lock() {
                 g.remove(&st.stream_id);
@@ -667,6 +698,39 @@ impl AndroidSessionManager {
         Ok(())
     }
 
+    pub fn wait_for_desktop_packet(
+        &self,
+        handle: u64,
+        timeout_ms: u64,
+    ) -> Result<bool, RemoteError> {
+        let entry = self.get_entry(handle)?;
+        let sync = {
+            let vg = entry
+                .video_state
+                .lock()
+                .map_err(|_| RemoteError::Io("Video state lock poisoned".to_string()))?;
+            let Some(st) = vg.as_ref() else {
+                return Ok(false);
+            };
+            Arc::clone(&st.sync)
+        };
+        let guard = sync
+            .0
+            .lock()
+            .map_err(|_| RemoteError::Io("Video queue lock poisoned".to_string()))?;
+        if !guard.queue.is_empty() {
+            return Ok(true);
+        }
+        if guard.closed || timeout_ms == 0 {
+            return Ok(false);
+        }
+        let (guard_after, _) = sync
+            .1
+            .wait_timeout(guard, Duration::from_millis(timeout_ms.min(250)))
+            .map_err(|_| RemoteError::Io("Video Condvar wait poisoned".to_string()))?;
+        Ok(!guard_after.queue.is_empty())
+    }
+
     pub fn poll_desktop_packet(&self, handle: u64) -> Result<Option<RawVideoPacket>, RemoteError> {
         let entry = self.get_entry(handle)?;
         let vg = entry
@@ -677,11 +741,138 @@ impl AndroidSessionManager {
             return Ok(None);
         };
         let _ = (st.codec_id, st.width, st.height);
-        let mut q = st
-            .queue
+        let mut g = st
+            .sync
+            .0
             .lock()
             .map_err(|_| RemoteError::Io("Video queue lock poisoned".to_string()))?;
-        Ok(q.pop_front())
+        Ok(g.queue.pop_front())
+    }
+
+    /// Waits up to `wait_ms` for at least one packet, drains & coalesces ALL pending `DirtyTiles`
+    /// delta packets into `compositor` in one lock pass (`0` stale queued frames!), and invokes
+    /// `blit_cb(rgba, width, height, dirty_bounds)` without cloning the multi-megabyte canvas.
+    pub fn poll_coalesced_dirty_tiles<F, B>(
+        &self,
+        handle: u64,
+        wait_ms: u64,
+        mut jpeg_cb: F,
+        blit_cb: B,
+    ) -> Result<Option<CoalescedDirtyFrame>, RemoteError>
+    where
+        F: FnMut(&[u8], u32, u32) -> Result<Vec<u8>, RemoteError>,
+        B: FnOnce(&[u8], u32, u32, DirtyBounds) -> Result<(), RemoteError>,
+    {
+        let entry = self.get_entry(handle)?;
+        let sync = {
+            let vg = entry
+                .video_state
+                .lock()
+                .map_err(|_| RemoteError::Io("Video state lock poisoned".to_string()))?;
+            let Some(st) = vg.as_ref() else {
+                return Ok(None);
+            };
+            Arc::clone(&st.sync)
+        };
+
+        let batch: Vec<RawVideoPacket> = {
+            let mut g = sync
+                .0
+                .lock()
+                .map_err(|_| RemoteError::Io("Video queue lock poisoned".to_string()))?;
+            if g.queue.is_empty() && !g.closed && wait_ms > 0 {
+                let (waited, _) = sync
+                    .1
+                    .wait_timeout(g, Duration::from_millis(wait_ms.min(250)))
+                    .map_err(|_| RemoteError::Io("Video Condvar wait poisoned".to_string()))?;
+                g = waited;
+            }
+            let mut out = Vec::with_capacity(g.queue.len());
+            while let Some(front) = g.queue.front() {
+                if front.codec_id != CODEC_DIRTY_TILES {
+                    break;
+                }
+                if let Some(pkt) = g.queue.pop_front() {
+                    out.push(pkt);
+                }
+            }
+            out
+        };
+
+        if batch.is_empty() {
+            return Ok(None);
+        }
+
+        let mut comp = entry
+            .compositor
+            .lock()
+            .map_err(|_| RemoteError::Io("DirtyTiles compositor lock poisoned".to_string()))?;
+        let mut dirty_union = DirtyBounds::default();
+        let mut any_kf = false;
+        let mut final_w = 0u32;
+        let mut final_h = 0u32;
+
+        for pkt in &batch {
+            let prev_dims = comp.dimensions();
+            let (w, h, pkt_bounds) =
+                comp.apply_wire_packet_bounds(&pkt.wire_bytes, &mut jpeg_cb)?;
+            final_w = w;
+            final_h = h;
+            if pkt.is_keyframe || (prev_dims != (0, 0) && prev_dims != (w, h)) {
+                any_kf = true;
+                dirty_union = DirtyBounds {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                };
+            } else {
+                dirty_union = dirty_union.union(pkt_bounds);
+            }
+        }
+
+        if !dirty_union.is_empty() && final_w > 0 && final_h > 0 {
+            blit_cb(comp.rgba_bytes(), final_w, final_h, dirty_union)?;
+        }
+
+        Ok(Some(CoalescedDirtyFrame {
+            width: final_w,
+            height: final_h,
+            dirty: dirty_union,
+            is_keyframe: any_kf,
+        }))
+    }
+
+    pub fn compositor_dimensions(&self, handle: u64) -> Result<(u32, u32), RemoteError> {
+        let entry = self.get_entry(handle)?;
+        let comp = entry
+            .compositor
+            .lock()
+            .map_err(|_| RemoteError::Io("DirtyTiles compositor lock poisoned".to_string()))?;
+        Ok(comp.dimensions())
+    }
+
+    pub fn sync_current_canvas<B>(&self, handle: u64, blit_cb: B) -> Result<bool, RemoteError>
+    where
+        B: FnOnce(&[u8], u32, u32, DirtyBounds) -> Result<(), RemoteError>,
+    {
+        let entry = self.get_entry(handle)?;
+        let comp = entry
+            .compositor
+            .lock()
+            .map_err(|_| RemoteError::Io("DirtyTiles compositor lock poisoned".to_string()))?;
+        let (w, h) = comp.dimensions();
+        if w == 0 || h == 0 || comp.rgba_bytes().is_empty() {
+            return Ok(false);
+        }
+        let full = DirtyBounds {
+            x: 0,
+            y: 0,
+            width: w,
+            height: h,
+        };
+        blit_cb(comp.rgba_bytes(), w, h, full)?;
+        Ok(true)
     }
 
     pub fn composite_dirty_tiles_rgba<F>(
@@ -771,7 +962,9 @@ impl AndroidSessionManager {
                     }
                     RemoteError::Io("Timed out waiting for clipboard ACK".to_string())
                 })?
-                .map_err(|_| RemoteError::Io("Connection closed waiting for clipboard ACK".to_string()))?;
+                .map_err(|_| {
+                    RemoteError::Io("Connection closed waiting for clipboard ACK".to_string())
+                })?;
             if reply.msg_type == clipboard_msg::ACK {
                 Ok(())
             } else {
@@ -796,7 +989,9 @@ impl AndroidSessionManager {
         progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> Result<String, RemoteError> {
         if owned_fd < 0 {
-            return Err(RemoteError::Io("Invalid negative upload file descriptor".to_string()));
+            return Err(RemoteError::Io(
+                "Invalid negative upload file descriptor".to_string(),
+            ));
         }
         let mut src_file = unsafe { File::from_raw_fd(owned_fd) };
         let _ = validate_single_filename(filename)?;
@@ -834,8 +1029,12 @@ impl AndroidSessionManager {
 
             let resp = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                 .await
-                .map_err(|_| RemoteError::Io("Timed out waiting for upload offer reply".to_string()))?
-                .ok_or_else(|| RemoteError::Io("Connection closed during upload offer".to_string()))?;
+                .map_err(|_| {
+                    RemoteError::Io("Timed out waiting for upload offer reply".to_string())
+                })?
+                .ok_or_else(|| {
+                    RemoteError::Io("Connection closed during upload offer".to_string())
+                })?;
             if resp.msg_type == xfer_msg::ERROR {
                 return Err(parse_xfer_error(&resp.payload));
             }
@@ -899,7 +1098,9 @@ impl AndroidSessionManager {
             let done_frame = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                 .await
                 .map_err(|_| RemoteError::Io("Timed out finalizing upload".to_string()))?
-                .ok_or_else(|| RemoteError::Io("Connection closed finalizing upload".to_string()))?;
+                .ok_or_else(|| {
+                    RemoteError::Io("Connection closed finalizing upload".to_string())
+                })?;
             if done_frame.msg_type == xfer_msg::ERROR {
                 return Err(parse_xfer_error(&done_frame.payload));
             }
@@ -961,7 +1162,9 @@ impl AndroidSessionManager {
 
             let meta_frame = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                 .await
-                .map_err(|_| RemoteError::Io("Timed out waiting for download metadata".to_string()))?
+                .map_err(|_| {
+                    RemoteError::Io("Timed out waiting for download metadata".to_string())
+                })?
                 .ok_or_else(|| RemoteError::Io("Connection closed during download".to_string()))?;
             if meta_frame.msg_type == xfer_msg::ERROR {
                 return Err(parse_xfer_error(&meta_frame.payload));
@@ -1069,20 +1272,21 @@ impl AndroidSessionManager {
         }
         if let Ok(mut vg) = entry.video_state.lock() {
             if let Some(st) = vg.take() {
+                if let Ok(mut g) = st.sync.0.lock() {
+                    g.closed = true;
+                    st.sync.1.notify_all();
+                }
                 st.reader_task.abort();
             }
         }
         let writer = entry.writer.clone();
-        let wt = entry
-            .writer_task
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
+        let wt = entry.writer_task.lock().ok().and_then(|mut g| g.take());
         entry.reader_task.abort();
         if let Ok(rt) = self.runtime() {
             rt.spawn(async move {
                 if let Ok(bye) = RawFrame::control_json(&ControlMessage::Goodbye) {
-                    let _ = tokio::time::timeout(Duration::from_millis(50), writer.send_p0(bye)).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(50), writer.send_p0(bye)).await;
                 }
                 drop(writer);
                 if let Some(jh) = wt {
@@ -1101,7 +1305,8 @@ fn prepare_seekable_hashed_upload(
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let is_regular = unsafe { libc::fstat(src_file.as_raw_fd(), &mut st) } == 0
         && (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
-    let can_seek = is_regular && unsafe { libc::lseek(src_file.as_raw_fd(), 0, libc::SEEK_SET) } == 0;
+    let can_seek =
+        is_regular && unsafe { libc::lseek(src_file.as_raw_fd(), 0, libc::SEEK_SET) } == 0;
 
     if can_seek {
         let duped = unsafe { libc::dup(src_file.as_raw_fd()) };
@@ -1193,9 +1398,9 @@ async fn resolve_first_addr(endpoint: &str) -> Result<SocketAddr, RemoteError> {
     let mut addrs = lookup_host(endpoint)
         .await
         .map_err(|e| RemoteError::Config(format!("Cannot resolve endpoint '{endpoint}': {e}")))?;
-    addrs
-        .next()
-        .ok_or_else(|| RemoteError::Config(format!("Endpoint '{endpoint}' resolved to 0 addresses")))
+    addrs.next().ok_or_else(|| {
+        RemoteError::Config(format!("Endpoint '{endpoint}' resolved to 0 addresses"))
+    })
 }
 
 async fn pair_begin_async(
@@ -1312,11 +1517,8 @@ async fn connect_single_endpoint_async(
     expected_host_spki_hex: &str,
 ) -> Result<AndroidSessionEntry, RemoteError> {
     let addr = resolve_first_addr(endpoint).await?;
-    let client_cfg = build_pinned_client_config(
-        client_identity,
-        Some(expected_host_spki_hex),
-        ALPN_SESSION,
-    )?;
+    let client_cfg =
+        build_pinned_client_config(client_identity, Some(expected_host_spki_hex), ALPN_SESSION)?;
     let connector = TlsConnector::from(client_cfg);
     let tcp = TcpStream::connect(addr).await?;
     let _ = tcp.set_nodelay(true);
