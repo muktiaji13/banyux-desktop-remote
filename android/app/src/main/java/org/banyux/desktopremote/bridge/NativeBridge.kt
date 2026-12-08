@@ -77,6 +77,12 @@ object NativeBridge {
         return nativeConnectedEndpoint(handle)
     }
 
+    fun isSessionAlive(handle: Long): Boolean {
+        if (handle <= 0L) return false
+        ensureLoaded()
+        return nativeIsSessionAlive(handle)
+    }
+
     fun openShell(handle: Long, cols: Int, rows: Int) {
         ensureLoaded()
         nativeOpenShell(handle, cols, rows)
@@ -228,6 +234,9 @@ object NativeBridge {
 
     @JvmStatic
     private external fun nativeConnectedEndpoint(handle: Long): String
+
+    @JvmStatic
+    private external fun nativeIsSessionAlive(handle: Long): Boolean
 
     @JvmStatic
     private external fun nativeOpenShell(handle: Long, cols: Int, rows: Int)

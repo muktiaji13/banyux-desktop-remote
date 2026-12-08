@@ -41,6 +41,7 @@ class TrackpadGestureEngine(
     var sensitivity: Float = 1.4f
 ) {
     var mode: TouchMode = TouchMode.VIRTUAL_TRACKPAD
+    var zoomFactor: Float = 1.0f
 
     private var remoteWidth: Int = 1920
     private var remoteHeight: Int = 1080
@@ -58,6 +59,9 @@ class TrackpadGestureEngine(
     private var movedBeyondSlop: Boolean = false
     private var twoFingerActive: Boolean = false
     private var twoFingerScrolled: Boolean = false
+    private var pendingTwoFingerTap: Boolean = false
+    private var postTwoFingerCooldown: Boolean = false
+    private var gestureCancelled: Boolean = false
     private var scrollAccumY: Float = 0f
     private var draggingLeftButton: Boolean = false
     private var lastTapUpTimeMs: Long = -1000L
@@ -90,6 +94,15 @@ class TrackpadGestureEngine(
         return xn to yn
     }
 
+    fun cancelGestureForPinch() {
+        gestureCancelled = true
+        twoFingerActive = false
+        twoFingerScrolled = false
+        pendingTwoFingerTap = false
+        postTwoFingerCooldown = true
+        draggingLeftButton = false
+    }
+
     fun onPrimaryDown(x: Float, y: Float, timeMs: Long): List<RemoteInputCommand> {
         downX = x
         downY = y
@@ -99,6 +112,9 @@ class TrackpadGestureEngine(
         movedBeyondSlop = false
         twoFingerActive = false
         twoFingerScrolled = false
+        pendingTwoFingerTap = false
+        postTwoFingerCooldown = false
+        gestureCancelled = false
         scrollAccumY = 0f
 
         if (mode == TouchMode.DIRECT_TOUCH) {
@@ -113,7 +129,6 @@ class TrackpadGestureEngine(
             )
         }
 
-        // Virtual Trackpad double-tap-and-hold initiates left-button drag
         if (timeMs - lastTapUpTimeMs in 0..260L) {
             draggingLeftButton = true
             return listOf(RemoteInputCommand.Button(1, true))
@@ -124,9 +139,11 @@ class TrackpadGestureEngine(
 
     fun onSecondaryDown(x: Float, y: Float, timeMs: Long): List<RemoteInputCommand> {
         val _unused = x + y + timeMs
+        if (gestureCancelled) return emptyList()
         if (mode == TouchMode.VIRTUAL_TRACKPAD) {
             twoFingerActive = true
             twoFingerScrolled = false
+            pendingTwoFingerTap = false
             scrollAccumY = 0f
         }
         return emptyList()
@@ -139,6 +156,12 @@ class TrackpadGestureEngine(
         pointerCount: Int = 1
     ): List<RemoteInputCommand> {
         val _unused = timeMs
+        if (gestureCancelled || postTwoFingerCooldown) {
+            lastX = x
+            lastY = y
+            return emptyList()
+        }
+
         if (mode == TouchMode.DIRECT_TOUCH) {
             val (rx, ry) = mapViewportToRemote(x, y)
             cursorX = rx
@@ -147,13 +170,14 @@ class TrackpadGestureEngine(
             return listOf(RemoteInputCommand.Move(xn, yn))
         }
 
-        if (pointerCount >= 2 || twoFingerActive) {
+        if (pointerCount >= 2) {
             twoFingerActive = true
             val dy = y - lastY
             lastX = x
             lastY = y
             if (abs(y - downY) > tapSlopPx || twoFingerScrolled) {
                 twoFingerScrolled = true
+                pendingTwoFingerTap = false
                 scrollAccumY += dy
                 val stepPx = 28f
                 val steps = (scrollAccumY / stepPx).toInt()
@@ -165,9 +189,14 @@ class TrackpadGestureEngine(
             return emptyList()
         }
 
+        if (twoFingerActive || pendingTwoFingerTap) {
+            lastX = x
+            lastY = y
+            return emptyList()
+        }
+
         val distFromDown = hypot(x - downX, y - downY)
         if (!movedBeyondSlop && distFromDown <= tapSlopPx) {
-            // Absorb high-DPI finger jitter during stationary taps!
             return emptyList()
         }
         if (!movedBeyondSlop) {
@@ -182,7 +211,6 @@ class TrackpadGestureEngine(
         lastY = y
         if (dx == 0f && dy == 0f) return emptyList()
 
-        // Gentle pointer acceleration for comfortable one-thumb desktop traversal
         val speed = hypot(dx, dy)
         val accel = (1.0f + (speed / 36f).coerceAtMost(1.35f)) * sensitivity
         cursorX = (cursorX + dx * accel).coerceIn(0f, (remoteWidth - 1).toFloat())
@@ -193,11 +221,27 @@ class TrackpadGestureEngine(
     }
 
     fun onSecondaryUp(x: Float, y: Float, timeMs: Long): List<RemoteInputCommand> {
-        val _unused = x + y + timeMs
+        val _unused = x + y
+        if (gestureCancelled) return emptyList()
+        if (twoFingerActive) {
+            val elapsed = timeMs - downTimeMs
+            if (!twoFingerScrolled && elapsed <= 300L) {
+                pendingTwoFingerTap = true
+            } else {
+                postTwoFingerCooldown = true
+            }
+            twoFingerActive = false
+            twoFingerScrolled = false
+        }
         return emptyList()
     }
 
     fun onPrimaryUp(x: Float, y: Float, timeMs: Long): List<RemoteInputCommand> {
+        if (gestureCancelled) {
+            gestureCancelled = false
+            postTwoFingerCooldown = false
+            return emptyList()
+        }
         if (mode == TouchMode.DIRECT_TOUCH) {
             val (rx, ry) = mapViewportToRemote(x, y)
             cursorX = rx
@@ -216,9 +260,16 @@ class TrackpadGestureEngine(
             return listOf(RemoteInputCommand.Button(1, false))
         }
 
+        if (postTwoFingerCooldown) {
+            postTwoFingerCooldown = false
+            pendingTwoFingerTap = false
+            return emptyList()
+        }
+
         val elapsed = timeMs - downTimeMs
-        if (twoFingerActive) {
-            val wasTap = !twoFingerScrolled && elapsed <= 300L
+        if (pendingTwoFingerTap || twoFingerActive) {
+            val wasTap = (pendingTwoFingerTap || !twoFingerScrolled) && elapsed <= 300L
+            pendingTwoFingerTap = false
             twoFingerActive = false
             twoFingerScrolled = false
             return if (wasTap) {
@@ -247,7 +298,7 @@ class TrackpadGestureEngine(
         val rw = remoteWidth.toFloat()
         val rh = remoteHeight.toFloat()
 
-        val scale = minOf(vw / rw, vh / rh)
+        val scale = minOf(vw / rw, vh / rh) * zoomFactor.coerceIn(1.0f, 4.0f)
         val drawnW = rw * scale
         val drawnH = rh * scale
         val offsetX = (vw - drawnW) * 0.5f

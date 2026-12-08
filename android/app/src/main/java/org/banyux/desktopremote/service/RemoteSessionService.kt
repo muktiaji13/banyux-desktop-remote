@@ -31,6 +31,7 @@ class RemoteSessionService : Service() {
         when (intent?.action) {
             ACTION_START_SESSION -> {
                 val handle = intent.getLongExtra(EXTRA_HANDLE, 0L)
+                val hostId = intent.getStringExtra(EXTRA_HOST_ID).orEmpty()
                 val hostName = intent.getStringExtra(EXTRA_HOST_NAME) ?: "BANYUX Host"
                 val endpoint = intent.getStringExtra(EXTRA_ENDPOINT).orEmpty()
                 if (handle <= 0L) {
@@ -38,6 +39,7 @@ class RemoteSessionService : Service() {
                     return START_NOT_STICKY
                 }
                 activeHandle = handle
+                activeHostDeviceId = hostId
                 activeHostName = hostName
                 activeEndpoint = endpoint
                 activeOverOverlay = OverlayDetector.isOverlayIp(endpoint)
@@ -75,7 +77,8 @@ class RemoteSessionService : Service() {
         val h = activeHandle
         if (h > 0L) {
             activeHandle = 0L
-            NativeBridge.disconnect(h)
+            activeHostDeviceId = ""
+            Thread({ NativeBridge.disconnect(h) }, "bdr-svc-disc").start()
         }
         super.onDestroy()
     }
@@ -84,11 +87,12 @@ class RemoteSessionService : Service() {
         val h = activeHandle
         val wasOverlay = activeOverOverlay
         activeHandle = 0L
+        activeHostDeviceId = ""
         activeHostName = ""
         activeEndpoint = ""
         activeOverOverlay = false
         if (h > 0L) {
-            NativeBridge.disconnect(h)
+            Thread({ NativeBridge.disconnect(h) }, "bdr-svc-disc").start()
             sendBroadcast(
                 Intent(ACTION_SESSION_ENDED).apply {
                     setPackage(packageName)
@@ -161,12 +165,17 @@ class RemoteSessionService : Service() {
         const val ACTION_SESSION_ENDED = "org.banyux.desktopremote.action.SESSION_ENDED"
 
         const val EXTRA_HANDLE = "extra_handle"
+        const val EXTRA_HOST_ID = "extra_host_id"
         const val EXTRA_HOST_NAME = "extra_host_name"
         const val EXTRA_ENDPOINT = "extra_endpoint"
         const val EXTRA_WAS_OVERLAY = "extra_was_overlay"
 
         @Volatile
         var activeHandle: Long = 0L
+            private set
+
+        @Volatile
+        var activeHostDeviceId: String = ""
             private set
 
         @Volatile
@@ -181,14 +190,22 @@ class RemoteSessionService : Service() {
         var activeOverOverlay: Boolean = false
             private set
 
-        fun startForSession(context: Context, handle: Long, hostName: String, endpoint: String) {
+        fun startForSession(
+            context: Context,
+            handle: Long,
+            hostDeviceId: String,
+            hostName: String,
+            endpoint: String
+        ) {
             activeHandle = handle
+            activeHostDeviceId = hostDeviceId
             activeHostName = hostName
             activeEndpoint = endpoint
             activeOverOverlay = OverlayDetector.isOverlayIp(endpoint)
             val intent = Intent(context, RemoteSessionService::class.java).apply {
                 action = ACTION_START_SESSION
                 putExtra(EXTRA_HANDLE, handle)
+                putExtra(EXTRA_HOST_ID, hostDeviceId)
                 putExtra(EXTRA_HOST_NAME, hostName)
                 putExtra(EXTRA_ENDPOINT, endpoint)
             }
@@ -202,9 +219,13 @@ class RemoteSessionService : Service() {
         fun disconnectActive(context: Context): Boolean {
             val wasOverlay = activeOverOverlay
             val h = activeHandle
+            activeHandle = 0L
+            activeHostDeviceId = ""
+            activeHostName = ""
+            activeEndpoint = ""
+            activeOverOverlay = false
             if (h > 0L) {
-                activeHandle = 0L
-                NativeBridge.disconnect(h)
+                Thread({ NativeBridge.disconnect(h) }, "bdr-disc").start()
             }
             val intent = Intent(context, RemoteSessionService::class.java).apply {
                 action = ACTION_DISCONNECT_NOW

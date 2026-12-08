@@ -9,6 +9,46 @@ import android.os.Build
 import android.view.Surface
 
 /**
+ * Buffers the initial H.264 SPS+PPS+IDR keyframe (and up to 48 subsequent delta P-frames)
+ * while `SurfaceView` is completing layout so Frame #1 is never lost on startup or codec switch.
+ */
+class H264KeyframeLatch(private val maxPendingDeltas: Int = 48) {
+    private val pending = ArrayDeque<ByteArray>()
+    private var hasKeyframe = false
+
+    @Synchronized
+    fun reset() {
+        pending.clear()
+        hasKeyframe = false
+    }
+
+    @Synchronized
+    fun onIncomingH264Packet(
+        framedPacket: ByteArray,
+        isKeyframe: Boolean,
+        surfaceReady: Boolean
+    ): List<ByteArray> {
+        if (isKeyframe) {
+            pending.clear()
+            pending.addLast(framedPacket)
+            hasKeyframe = true
+        } else if (hasKeyframe && pending.size <= maxPendingDeltas) {
+            pending.addLast(framedPacket)
+        } else if (!hasKeyframe && surfaceReady) {
+            return listOf(framedPacket)
+        }
+
+        if (!surfaceReady || pending.isEmpty()) {
+            return emptyList()
+        }
+        val out = pending.toList()
+        pending.clear()
+        hasKeyframe = false
+        return out
+    }
+}
+
+/**
  * Hardware-accelerated H.264 Annex-B decoder using Android's `MediaCodec` (`video/avc`),
  * rendering directly onto `SurfaceView` with low-latency mode on Android 11+.
  */
@@ -49,27 +89,37 @@ class H264SurfaceDecoder {
         val dec = codec ?: return
         if (length <= 0) return
         runCatching {
-            val inIdx = dec.dequeueInputBuffer(8_000L)
-            if (inIdx >= 0) {
-                val inBuf = dec.getInputBuffer(inIdx)
-                if (inBuf != null) {
-                    inBuf.clear()
-                    val copyLen = minOf(length, inBuf.remaining())
-                    inBuf.put(nalBytes, offset, copyLen)
-                    val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                    presentationUs += 33_333L
-                    dec.queueInputBuffer(inIdx, 0, copyLen, presentationUs, flags)
-                }
-            }
-
-            val info = MediaCodec.BufferInfo()
-            while (true) {
-                val outIdx = dec.dequeueOutputBuffer(info, 0L)
-                if (outIdx >= 0) {
-                    dec.releaseOutputBuffer(outIdx, true)
-                } else {
+            drainOutputs(dec)
+            val maxAttempts = if (isKeyframe) 4 else 1
+            for (attempt in 0 until maxAttempts) {
+                val inIdx = dec.dequeueInputBuffer(10_000L)
+                if (inIdx >= 0) {
+                    val inBuf = dec.getInputBuffer(inIdx)
+                    if (inBuf != null && inBuf.remaining() >= length) {
+                        inBuf.clear()
+                        inBuf.put(nalBytes, offset, length)
+                        val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        presentationUs += 33_333L
+                        dec.queueInputBuffer(inIdx, 0, length, presentationUs, flags)
+                    } else {
+                        dec.queueInputBuffer(inIdx, 0, 0, presentationUs, 0)
+                    }
                     break
                 }
+                drainOutputs(dec)
+            }
+            drainOutputs(dec)
+        }
+    }
+
+    private fun drainOutputs(dec: MediaCodec) {
+        val info = MediaCodec.BufferInfo()
+        while (true) {
+            val outIdx = dec.dequeueOutputBuffer(info, 0L)
+            if (outIdx >= 0) {
+                dec.releaseOutputBuffer(outIdx, true)
+            } else {
+                break
             }
         }
     }

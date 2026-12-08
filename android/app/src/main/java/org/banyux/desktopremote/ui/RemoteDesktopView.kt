@@ -11,6 +11,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.Surface
@@ -23,6 +24,7 @@ import org.banyux.desktopremote.input.RemoteInputCommand
 import org.banyux.desktopremote.input.TouchMode
 import org.banyux.desktopremote.input.TrackpadGestureEngine
 import java.nio.ByteBuffer
+import kotlin.math.roundToInt
 
 class RemoteDesktopView(
     context: Context,
@@ -49,8 +51,9 @@ class RemoteDesktopView(
     private var zoomFactor: Float = 1.0f
     private var lastMoveSendMs: Long = 0L
 
+    // Keep INVISIBLE (never GONE) when inactive so SurfaceHolder creates the hardware Surface upfront!
     private val h264SurfaceView = SurfaceView(context).apply {
-        visibility = View.GONE
+        visibility = View.INVISIBLE
         holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
                 availableSurface = holder.surface
@@ -106,7 +109,6 @@ class RemoteDesktopView(
                 canvas.drawColor(Color.TRANSPARENT)
             }
 
-            // Draw crisp local Sky-Cyan pointer overlay in Virtual Trackpad mode for zero-lag feedback
             if (!viewOnly && gestureEngine.mode == TouchMode.VIRTUAL_TRACKPAD) {
                 val (cx, cy) = gestureEngine.cursorPosition()
                 val px = left + (cx / rw) * drawnW
@@ -127,9 +129,16 @@ class RemoteDesktopView(
     private val pinchDetector = ScaleGestureDetector(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                gestureEngine.cancelGestureForPinch()
+                return true
+            }
+
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 if (detector.currentSpan > StitchTheme.dp(context, 72)) {
                     zoomFactor = (zoomFactor * detector.scaleFactor).coerceIn(1.0f, 4.0f)
+                    gestureEngine.zoomFactor = zoomFactor
+                    updateH264SurfaceViewport()
                     overlayCanvasView.invalidate()
                 }
                 return true
@@ -141,7 +150,7 @@ class RemoteDesktopView(
         setBackgroundColor(StitchTheme.BG_CANVAS)
         addView(
             h264SurfaceView,
-            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER)
         )
         overlayCanvasView.setBackgroundColor(Color.TRANSPARENT)
         addView(
@@ -152,6 +161,8 @@ class RemoteDesktopView(
 
     fun resetZoom() {
         zoomFactor = 1.0f
+        gestureEngine.zoomFactor = 1.0f
+        updateH264SurfaceViewport()
         overlayCanvasView.invalidate()
     }
 
@@ -160,8 +171,29 @@ class RemoteDesktopView(
         remoteH = height.coerceAtLeast(1)
         activeCodecId = codecId
         gestureEngine.setRemoteDimensions(remoteW, remoteH)
-        h264SurfaceView.visibility = if (codecId == 2) View.VISIBLE else View.GONE
+        h264SurfaceView.visibility = if (codecId == 2) View.VISIBLE else View.INVISIBLE
+        updateH264SurfaceViewport()
         overlayCanvasView.invalidate()
+    }
+
+    private fun updateH264SurfaceViewport() {
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        val rw = remoteW.toFloat().coerceAtLeast(1f)
+        val rh = remoteH.toFloat().coerceAtLeast(1f)
+        val fitScale = minOf(vw / rw, vh / rh)
+        val baseW = (rw * fitScale).roundToInt().coerceAtLeast(1)
+        val baseH = (rh * fitScale).roundToInt().coerceAtLeast(1)
+        val lp = h264SurfaceView.layoutParams as? LayoutParams ?: return
+        if (lp.width != baseW || lp.height != baseH) {
+            lp.width = baseW
+            lp.height = baseH
+            lp.gravity = Gravity.CENTER
+            h264SurfaceView.layoutParams = lp
+        }
+        h264SurfaceView.scaleX = zoomFactor
+        h264SurfaceView.scaleY = zoomFactor
     }
 
     fun updateDirtyTilesRgba(width: Int, height: Int, framedBytes: ByteArray, headerOffset: Int = 8) {
@@ -195,11 +227,16 @@ class RemoteDesktopView(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         gestureEngine.setViewport(w, h)
+        post { updateH264SurfaceViewport() }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.pointerCount >= 2) {
             pinchDetector.onTouchEvent(event)
+            if (pinchDetector.isInProgress) {
+                gestureEngine.cancelGestureForPinch()
+                return true
+            }
         }
         if (viewOnly) return true
 
@@ -213,7 +250,6 @@ class RemoteDesktopView(
             MotionEvent.ACTION_MOVE -> {
                 val raw = gestureEngine.onMove(event.x, event.y, now, event.pointerCount)
                 overlayCanvasView.invalidate()
-                // Throttle high-rate pointer move packets to <= 60 Hz over P0
                 val wallNow = SystemClock.uptimeMillis()
                 if (raw.size == 1 && raw[0] is RemoteInputCommand.Move) {
                     if (wallNow - lastMoveSendMs < 16L) {

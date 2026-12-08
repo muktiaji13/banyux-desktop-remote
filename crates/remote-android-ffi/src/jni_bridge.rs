@@ -11,8 +11,9 @@ use crate::dirty_tiles_android::CODEC_DIRTY_TILES;
 use crate::session_core::AndroidSessionManager;
 use remote_core::error::RemoteError;
 use remote_core::transfer::OverwritePolicy;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{c_char, c_void, CString};
 use std::mem::transmute;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
@@ -20,6 +21,7 @@ use std::ptr;
 pub type JNIEnv = *const *const c_void;
 pub type jboolean = u8;
 pub type jbyte = i8;
+pub type jchar = u16;
 pub type jint = i32;
 pub type jlong = i64;
 pub type jsize = jint;
@@ -31,6 +33,7 @@ pub type jintArray = jobject;
 pub type jmethodID = *mut c_void;
 
 const JNI_FALSE: jboolean = 0;
+const JNI_TRUE: jboolean = 1;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -51,9 +54,10 @@ const SLOT_GET_METHOD_ID: usize = 33;
 const SLOT_CALL_VOID_METHOD_A: usize = 63;
 const SLOT_GET_STATIC_METHOD_ID: usize = 113;
 const SLOT_CALL_STATIC_OBJECT_METHOD_A: usize = 116;
-const SLOT_NEW_STRING_UTF: usize = 167;
-const SLOT_GET_STRING_UTF_CHARS: usize = 169;
-const SLOT_RELEASE_STRING_UTF_CHARS: usize = 170;
+const SLOT_NEW_STRING: usize = 163;
+const SLOT_GET_STRING_LENGTH: usize = 164;
+const SLOT_GET_STRING_CHARS: usize = 165;
+const SLOT_RELEASE_STRING_CHARS: usize = 166;
 const SLOT_GET_ARRAY_LENGTH: usize = 171;
 const SLOT_NEW_BYTE_ARRAY: usize = 176;
 const SLOT_NEW_INT_ARRAY: usize = 179;
@@ -84,7 +88,10 @@ unsafe fn jni_throw_runtime_exception(env: *mut JNIEnv, message: &str) {
         transmute(find_ptr);
     let throw_new: unsafe extern "C" fn(*mut JNIEnv, jclass, *const c_char) -> jint =
         transmute(throw_ptr);
-    let clean: String = message.chars().filter(|&c| c != '\0').collect();
+    let clean: String = message
+        .chars()
+        .map(|c| if c.is_ascii() && c != '\0' { c } else { '?' })
+        .collect();
     let c_msg = CString::new(clean).unwrap_or_default();
     let cls = find_class(env, c"java/lang/RuntimeException".as_ptr());
     if !cls.is_null() {
@@ -122,32 +129,50 @@ unsafe fn jni_get_string(env: *mut JNIEnv, s: jstring) -> Result<String, RemoteE
     if s.is_null() {
         return Err(RemoteError::Config("Null Java string argument".to_string()));
     }
-    let get_ptr = vtable_slot(env, SLOT_GET_STRING_UTF_CHARS)?;
-    let rel_ptr = vtable_slot(env, SLOT_RELEASE_STRING_UTF_CHARS)?;
-    let get_fn: unsafe extern "C" fn(*mut JNIEnv, jstring, *mut jboolean) -> *const c_char =
+    let len_ptr = vtable_slot(env, SLOT_GET_STRING_LENGTH)?;
+    let get_ptr = vtable_slot(env, SLOT_GET_STRING_CHARS)?;
+    let rel_ptr = vtable_slot(env, SLOT_RELEASE_STRING_CHARS)?;
+    let len_fn: unsafe extern "C" fn(*mut JNIEnv, jstring) -> jsize = transmute(len_ptr);
+    let get_fn: unsafe extern "C" fn(*mut JNIEnv, jstring, *mut jboolean) -> *const jchar =
         transmute(get_ptr);
-    let rel_fn: unsafe extern "C" fn(*mut JNIEnv, jstring, *const c_char) = transmute(rel_ptr);
+    let rel_fn: unsafe extern "C" fn(*mut JNIEnv, jstring, *const jchar) = transmute(rel_ptr);
 
+    let len = len_fn(env, s);
+    if len < 0 {
+        return Err(RemoteError::ProtocolViolation(
+            "Negative Java string length".to_string(),
+        ));
+    }
+    if len == 0 {
+        return Ok(String::new());
+    }
     let chars = get_fn(env, s, ptr::null_mut());
     if chars.is_null() {
         let _ = jni_exception_check_and_clear(env);
-        return Err(RemoteError::Io("GetStringUTFChars returned null".to_string()));
+        return Err(RemoteError::Io("GetStringChars returned null".to_string()));
     }
-    let out = CStr::from_ptr(chars).to_string_lossy().into_owned();
+    let slice = std::slice::from_raw_parts(chars, len as usize);
+    let out = String::from_utf16_lossy(slice);
     rel_fn(env, s, chars);
     Ok(out)
 }
 
 unsafe fn jni_new_string(env: *mut JNIEnv, text: &str) -> Result<jstring, RemoteError> {
-    let new_ptr = vtable_slot(env, SLOT_NEW_STRING_UTF)?;
-    let new_fn: unsafe extern "C" fn(*mut JNIEnv, *const c_char) -> jstring = transmute(new_ptr);
-    let sanitized: String = text.chars().filter(|&c| c != '\0').collect();
-    let c_str = CString::new(sanitized)
-        .map_err(|_| RemoteError::ProtocolViolation("Interior NUL in string".to_string()))?;
-    let js = new_fn(env, c_str.as_ptr());
+    let new_ptr = vtable_slot(env, SLOT_NEW_STRING)?;
+    let new_fn: unsafe extern "C" fn(*mut JNIEnv, *const jchar, jsize) -> jstring =
+        transmute(new_ptr);
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    let len = jsize::try_from(utf16.len())
+        .map_err(|_| RemoteError::ProtocolViolation("UTF-16 string exceeds jsize".to_string()))?;
+    let ptr_arg = if utf16.is_empty() {
+        ptr::null()
+    } else {
+        utf16.as_ptr()
+    };
+    let js = new_fn(env, ptr_arg, len);
     if js.is_null() {
         let _ = jni_exception_check_and_clear(env);
-        return Err(RemoteError::Io("NewStringUTF allocation failed".to_string()));
+        return Err(RemoteError::Io("NewString allocation failed".to_string()));
     }
     Ok(js)
 }
@@ -600,6 +625,24 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativeIsSessionAlive(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) -> jboolean {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if handle > 0 && AndroidSessionManager::global().is_session_alive(handle as u64) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })) {
+        Ok(v) => v,
+        Err(_) => JNI_FALSE,
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativeUploadFd(
     env: *mut JNIEnv,
     _cls: jclass,
@@ -610,7 +653,12 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
     scratch_dir: jstring,
     progress_listener: jobject,
 ) -> jstring {
+    // Wrap detached_fd immediately in OwnedFd so ANY early JNI string error closes it without leaking!
+    let mut fd_guard = (detached_fd >= 0).then(|| OwnedFd::from_raw_fd(detached_fd));
     guard_jni(env, ptr::null_mut(), || {
+        let owned = fd_guard
+            .take()
+            .ok_or_else(|| RemoteError::Io("Invalid negative upload file descriptor".to_string()))?;
         let fname = jni_get_string(env, filename)?;
         let scratch = PathBuf::from(jni_get_string(env, scratch_dir)?);
         let policy = match overwrite_policy_code {
@@ -622,7 +670,7 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
         let listener_addr = progress_listener as usize;
         let saved = AndroidSessionManager::global().upload_fd(
             handle as u64,
-            detached_fd,
+            owned.into_raw_fd(),
             &fname,
             policy,
             &scratch,
@@ -643,14 +691,18 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
     detached_fd: jint,
     progress_listener: jobject,
 ) -> jlong {
+    let mut fd_guard = (detached_fd >= 0).then(|| OwnedFd::from_raw_fd(detached_fd));
     guard_jni(env, -1, || {
+        let owned = fd_guard.take().ok_or_else(|| {
+            RemoteError::Io("Invalid negative download file descriptor".to_string())
+        })?;
         let rel = jni_get_string(env, remote_rel_path)?;
         let env_addr = env as usize;
         let listener_addr = progress_listener as usize;
         let written = AndroidSessionManager::global().download_fd(
             handle as u64,
             &rel,
-            detached_fd,
+            owned.into_raw_fd(),
             Some(&move |done, total| {
                 jni_emit_progress(env_addr as *mut JNIEnv, listener_addr as jobject, done, total);
             }),

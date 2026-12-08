@@ -14,6 +14,23 @@ import android.widget.TextView
 import org.banyux.desktopremote.bridge.NativeBridge
 import org.banyux.desktopremote.service.RemoteSessionService
 
+object ShellInputNormalizer {
+    fun normalizeCommittedText(raw: String): String =
+        raw.replace("\r\n", "\r").replace("\n", "\r")
+
+    fun pendingResizeAfterOpen(
+        openedCols: Int,
+        openedRows: Int,
+        measuredCols: Int,
+        measuredRows: Int
+    ): Pair<Int, Int>? =
+        if (measuredCols != openedCols || measuredRows != openedRows) {
+            measuredCols to measuredRows
+        } else {
+            null
+        }
+}
+
 class ShellFragment(private val activity: MainActivity) {
 
     val rootView = LinearLayout(activity).apply {
@@ -60,6 +77,7 @@ class ShellFragment(private val activity: MainActivity) {
     )
 
     private var shellOpenedForHandle: Long = 0L
+    private var openingShellInFlight = false
     private var pollingActive = false
 
     private val pollRunnable = object : Runnable {
@@ -72,9 +90,15 @@ class ShellFragment(private val activity: MainActivity) {
             }
             val scrollOff = terminalView.scrollOffsetLines
             activity.ioExecutor.execute {
-                val snap = runCatching { NativeBridge.shellSnapshotPacked(h, scrollOff) }.getOrNull()
+                val res = runCatching { NativeBridge.shellSnapshotPacked(h, scrollOff) }
+                val alive = if (res.isFailure) NativeBridge.isSessionAlive(h) else true
                 activity.uiHandler.post {
-                    if (snap != null) {
+                    if (!alive) {
+                        pollingActive = false
+                        activity.disconnectCurrentSession()
+                        return@post
+                    }
+                    res.getOrNull()?.let { snap ->
                         terminalView.updateSnapshot(snap)
                         val sbTag = if (scrollOff > 0) " [Scroll -$scrollOff]" else ""
                         headerStatus.text =
@@ -95,7 +119,6 @@ class ShellFragment(private val activity: MainActivity) {
     private fun buildLayout() {
         val sp6 = StitchTheme.dp(activity, 6)
 
-        // 1. Compact Header Bar
         val topBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -135,13 +158,11 @@ class ShellFragment(private val activity: MainActivity) {
         topBar.addView(discBtn)
         rootView.addView(topBar)
 
-        // 2. Canvas VT100/ANSI Terminal View
         rootView.addView(
             terminalView,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         )
 
-        // 3. Sticky Mobile Extra-Keys Bar
         val extraScroll = HorizontalScrollView(activity).apply {
             setBackgroundColor(StitchTheme.BG_SURFACE)
             isHorizontalScrollBarEnabled = false
@@ -197,22 +218,49 @@ class ShellFragment(private val activity: MainActivity) {
             return
         }
         pollingActive = true
-        if (shellOpenedForHandle != h) {
-            val (cols, rows) = terminalView.currentDimensions()
-            headerStatus.text = "Membuka PTY Shell (${cols}x${rows})..."
-            activity.ioExecutor.execute {
-                val res = runCatching { NativeBridge.openShell(h, cols, rows) }
-                activity.uiHandler.post {
-                    res.onSuccess {
-                        shellOpenedForHandle = h
-                        startPollingLoop()
-                    }.onFailure { err ->
+        if (shellOpenedForHandle == h) {
+            startPollingLoop()
+            return
+        }
+        if (terminalView.width <= 0 || terminalView.height <= 0) {
+            // Defer until Android completes initial layout pass so openShell gets real phone cols x rows!
+            terminalView.post {
+                if (pollingActive && RemoteSessionService.activeHandle == h) {
+                    openShellWithMeasuredGrid(h)
+                }
+            }
+        } else {
+            openShellWithMeasuredGrid(h)
+        }
+    }
+
+    private fun openShellWithMeasuredGrid(h: Long) {
+        if (shellOpenedForHandle == h || openingShellInFlight) return
+        openingShellInFlight = true
+        val (openedCols, openedRows) = terminalView.currentDimensions()
+        headerStatus.text = "Membuka PTY Shell (${openedCols}x${openedRows})..."
+        activity.ioExecutor.execute {
+            val res = runCatching { NativeBridge.openShell(h, openedCols, openedRows) }
+            activity.uiHandler.post {
+                openingShellInFlight = false
+                res.onSuccess {
+                    shellOpenedForHandle = h
+                    val (curCols, curRows) = terminalView.currentDimensions()
+                    ShellInputNormalizer.pendingResizeAfterOpen(openedCols, openedRows, curCols, curRows)
+                        ?.let { (nc, nr) ->
+                            activity.ioExecutor.execute {
+                                runCatching { NativeBridge.shellResize(h, nc, nr) }
+                            }
+                        }
+                    startPollingLoop()
+                }.onFailure { err ->
+                    if (!NativeBridge.isSessionAlive(h)) {
+                        activity.disconnectCurrentSession()
+                    } else {
                         headerStatus.text = "Shell gagal: ${err.message}"
                     }
                 }
             }
-        } else {
-            startPollingLoop()
         }
     }
 
@@ -244,7 +292,8 @@ class ShellFragment(private val activity: MainActivity) {
         val h = RemoteSessionService.activeHandle
         if (h <= 0L) return
         terminalView.resetScrollbackToLive()
-        val bytes = s.encodeToByteArray()
+        val normalized = ShellInputNormalizer.normalizeCommittedText(s)
+        val bytes = normalized.encodeToByteArray()
         activity.ioExecutor.execute {
             runCatching { NativeBridge.shellWrite(h, bytes) }
         }

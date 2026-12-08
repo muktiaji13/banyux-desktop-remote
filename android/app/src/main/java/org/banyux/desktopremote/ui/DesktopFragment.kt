@@ -18,6 +18,8 @@ import org.banyux.desktopremote.bridge.NativeBridge
 import org.banyux.desktopremote.input.RemoteInputCommand
 import org.banyux.desktopremote.input.TouchMode
 import org.banyux.desktopremote.service.RemoteSessionService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class DesktopFragment(private val activity: MainActivity) {
 
@@ -26,6 +28,11 @@ class DesktopFragment(private val activity: MainActivity) {
     }
 
     private val h264Decoder = H264SurfaceDecoder()
+    private val h264Latch = H264KeyframeLatch()
+    private val streamSerialExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "bdr-desktop-serial")
+    }
+    private val streamGeneration = AtomicLong(0L)
 
     private val desktopView = RemoteDesktopView(activity) { cmds ->
         val h = RemoteSessionService.activeHandle
@@ -53,10 +60,6 @@ class DesktopFragment(private val activity: MainActivity) {
     private var preferredScale: Int = 100
     private var preferredFps: Int = 20
 
-    @Volatile
-    private var streamRunning = false
-    private var pumpThread: Thread? = null
-
     init {
         buildLayout()
     }
@@ -73,7 +76,6 @@ class DesktopFragment(private val activity: MainActivity) {
             )
         )
 
-        // Collapsible Floating Stitch HUD Overlay (Top)
         val hudWrapper = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = StitchTheme.roundedBg(
@@ -180,7 +182,6 @@ class DesktopFragment(private val activity: MainActivity) {
         controlsScroll.addView(controlsRow)
         hudExpandedPanel.addView(controlsScroll)
 
-        // Special X11 Keys Strip (Super, Esc, Tab, Alt+Tab, Enter, F1..F12)
         specialKeysBar = HorizontalScrollView(activity).apply {
             visibility = View.GONE
             isHorizontalScrollBarEnabled = false
@@ -227,14 +228,9 @@ class DesktopFragment(private val activity: MainActivity) {
             statusLabel.text = "Belum terhubung — pilih laptop di tab Devices"
             return
         }
-        if (streamRunning) return
         startStreamInternal(h)
     }
 
-    /**
-     * Automatically pauses video stream (`video_msg::STOP` -> `0%` host CPU & `0 B/s` mobile data)
-     * whenever the user switches tabs or backgrounds the app!
-     */
     fun onHostStop() {
         stopStreamInternal()
     }
@@ -247,77 +243,106 @@ class DesktopFragment(private val activity: MainActivity) {
     private fun restartStreamWithNewSettings() {
         val h = RemoteSessionService.activeHandle
         if (h <= 0L) return
-        stopStreamInternal()
         startStreamInternal(h)
     }
 
     private fun startStreamInternal(handle: Long) {
-        streamRunning = true
-        statusLabel.text = "Memulai Desktop Stream..."
+        val myGen = streamGeneration.incrementAndGet()
         val reqCodec = preferredCodecId
         val reqFps = preferredFps
         val reqScale = preferredScale
+        statusLabel.text = "Memulai Desktop Stream..."
 
-        val worker = Thread({
-            val started = runCatching {
+        // Serialized single-thread executor guarantees any prior pump loop exits, calls stopDesktopStream,
+        // and releases H264SurfaceDecoder BEFORE the new stream opens!
+        streamSerialExecutor.execute {
+            if (streamGeneration.get() != myGen) return@execute
+            NativeBridge.stopDesktopStream(handle)
+            h264Decoder.release()
+            h264Latch.reset()
+
+            val info = runCatching {
                 NativeBridge.startDesktopStream(handle, reqCodec, reqFps, reqScale)
-            }
-            val info = started.getOrElse { err ->
-                streamRunning = false
+            }.getOrElse { err ->
                 activity.uiHandler.post {
-                    statusLabel.text = "Desktop gagal: ${err.message}"
+                    if (!NativeBridge.isSessionAlive(handle)) {
+                        activity.disconnectCurrentSession()
+                    } else {
+                        statusLabel.text = "Desktop gagal: ${err.message}"
+                    }
                 }
-                return@Thread
+                return@execute
             }
 
             activity.uiHandler.post {
-                desktopView.configureStreamGeometry(info.width, info.height, info.codecId)
-                val codecName = if (info.codecId == 1) "DirtyTiles" else "H.264 HW"
-                statusLabel.text =
-                    "${RemoteSessionService.activeHostName} • ${info.width}x${info.height} ($codecName)"
+                if (streamGeneration.get() == myGen) {
+                    desktopView.configureStreamGeometry(info.width, info.height, info.codecId)
+                    val codecName = if (info.codecId == 1) "DirtyTiles" else "H.264 HW"
+                    statusLabel.text =
+                        "${RemoteSessionService.activeHostName} • ${info.width}x${info.height} ($codecName)"
+                }
             }
 
-            while (streamRunning && RemoteSessionService.activeHandle == handle) {
-                val frame = runCatching { NativeBridge.pollDesktopFrame(handle) }.getOrNull()
-                if (frame == null || frame.size < 8) {
-                    try {
+            try {
+                while (streamGeneration.get() == myGen && RemoteSessionService.activeHandle == handle) {
+                    val pollRes = runCatching { NativeBridge.pollDesktopFrame(handle) }
+                    if (pollRes.isFailure) {
+                        if (!NativeBridge.isSessionAlive(handle)) {
+                            activity.uiHandler.post { activity.disconnectCurrentSession() }
+                            break
+                        }
+                        Thread.sleep(16L)
+                        continue
+                    }
+
+                    val frame = pollRes.getOrNull()
+                    if (frame == null || frame.size < 8) {
+                        if (!NativeBridge.isSessionAlive(handle)) {
+                            activity.uiHandler.post { activity.disconnectCurrentSession() }
+                            break
+                        }
                         Thread.sleep(10L)
-                    } catch (_: InterruptedException) {
-                        break
+                        continue
                     }
-                    continue
-                }
 
-                val codec = frame[0].toInt() and 0xFF
-                val isKeyframe = (frame[1].toInt() and 0xFF) != 0
-                val fw = ((frame[2].toInt() and 0xFF) shl 8) or (frame[3].toInt() and 0xFF)
-                val fh = ((frame[4].toInt() and 0xFF) shl 8) or (frame[5].toInt() and 0xFF)
+                    val codec = frame[0].toInt() and 0xFF
+                    val isKeyframe = (frame[1].toInt() and 0xFF) != 0
+                    val fw = ((frame[2].toInt() and 0xFF) shl 8) or (frame[3].toInt() and 0xFF)
+                    val fh = ((frame[4].toInt() and 0xFF) shl 8) or (frame[5].toInt() and 0xFF)
 
-                if (codec == 1) {
-                    desktopView.updateDirtyTilesRgba(fw, fh, frame, headerOffset = 8)
-                } else if (codec == 2) {
-                    val surface = desktopView.availableSurface
-                    if (surface != null && h264Decoder.ensureConfigured(surface, fw, fh)) {
-                        h264Decoder.decodeAnnexBNal(frame, 8, frame.size - 8, isKeyframe)
+                    if (codec == 1) {
+                        desktopView.updateDirtyTilesRgba(fw, fh, frame, headerOffset = 8)
+                    } else if (codec == 2) {
+                        val surface = desktopView.availableSurface
+                        val ready = surface != null && surface.isValid &&
+                            h264Decoder.ensureConfigured(surface, fw, fh)
+                        val batch = h264Latch.onIncomingH264Packet(frame, isKeyframe, ready)
+                        for (pkt in batch) {
+                            val kf = (pkt[1].toInt() and 0xFF) != 0
+                            h264Decoder.decodeAnnexBNal(pkt, 8, pkt.size - 8, kf)
+                        }
                     }
                 }
+            } catch (_: InterruptedException) {
+                // Exiting cleanly
+            } finally {
+                NativeBridge.stopDesktopStream(handle)
+                h264Decoder.release()
+                h264Latch.reset()
             }
-        }, "bdr-desktop-video")
-        pumpThread = worker
-        worker.start()
+        }
     }
 
     private fun stopStreamInternal() {
-        streamRunning = false
-        pumpThread?.interrupt()
-        pumpThread = null
+        streamGeneration.incrementAndGet()
         val h = RemoteSessionService.activeHandle
-        if (h > 0L) {
-            activity.ioExecutor.execute {
+        streamSerialExecutor.execute {
+            if (h > 0L) {
                 NativeBridge.stopDesktopStream(h)
             }
+            h264Decoder.release()
+            h264Latch.reset()
         }
-        h264Decoder.release()
     }
 
     private fun showTypeTextDialog() {

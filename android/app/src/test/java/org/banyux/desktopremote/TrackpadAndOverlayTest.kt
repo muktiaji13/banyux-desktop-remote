@@ -117,5 +117,88 @@ class TrackpadAndOverlayTest {
         assertEquals(65535, botMove.xNorm)
         assertEquals(65535, botMove.yNorm)
         engine.onPrimaryUp(1200f, 1915f, 140L)
+
+        // When pinch-zoomed 2.0x around center, touching (270f, 960f) maps to x = 25% of 1920 (~16384), NOT 25% unzoomed!
+        engine.zoomFactor = 2.0f
+        val zoomedCmds = engine.onPrimaryDown(270f, 960f, 200L)
+        val zoomedMove = zoomedCmds.first() as RemoteInputCommand.Move
+        assertTrue("Expected zoomed xNorm near 24576, got ${zoomedMove.xNorm}", zoomedMove.xNorm in 24000..25200)
+        engine.onPrimaryUp(270f, 960f, 230L)
+    }
+
+    @Test
+    fun twoFingerSequentialLiftAndPinchCancelPreventSpuriousScrollOrClick() {
+        val engine = TrackpadGestureEngine(tapSlopPx = 12f, sensitivity = 1.4f)
+        engine.setRemoteDimensions(1920, 1080)
+        engine.setViewport(1080, 2400)
+
+        // 1. Two-finger scroll followed by lifting 1 finger while other finger shifts coordinates must NOT emit extra scroll jump
+        engine.onPrimaryDown(200f, 300f, 0L)
+        engine.onSecondaryDown(260f, 300f, 10L)
+        val initialScroll = engine.onMove(200f, 360f, 40L, pointerCount = 2)
+        assertTrue(initialScroll.any { it is RemoteInputCommand.Scroll })
+
+        // Secondary finger lifts -> remaining single-finger coordinates jump to (260f, 520f) before lifting
+        engine.onSecondaryUp(260f, 360f, 60L)
+        val afterSecondaryLift = engine.onMove(260f, 520f, 80L, pointerCount = 1)
+        assertFalse(
+            "Single remaining finger after 2-finger release must NOT fire spurious Scroll",
+            afterSecondaryLift.any { it is RemoteInputCommand.Scroll }
+        )
+        assertEquals(emptyList<RemoteInputCommand>(), engine.onPrimaryUp(260f, 520f, 100L))
+
+        // 2. Active pinch-zoom cancels tap/right-click/scroll emission
+        engine.onPrimaryDown(300f, 300f, 200L)
+        engine.onSecondaryDown(400f, 400f, 210L)
+        engine.cancelGestureForPinch()
+        assertEquals(emptyList<RemoteInputCommand>(), engine.onMove(250f, 250f, 240L, pointerCount = 2))
+        assertEquals(emptyList<RemoteInputCommand>(), engine.onSecondaryUp(450f, 450f, 260L))
+        assertEquals(emptyList<RemoteInputCommand>(), engine.onPrimaryUp(250f, 250f, 270L))
+    }
+
+    @Test
+    fun h264KeyframeLatchBuffersInitialIdrUntilSurfaceBecomesReady() {
+        val buffer = org.banyux.desktopremote.ui.H264KeyframeLatch()
+        val spsPpsIdr = byteArrayOf(2, 1, 0x05, 0x00, 0x02, 0xD0.toByte(), 0, 0, 0, 0, 0, 1, 0x67)
+        val pFrame1 = byteArrayOf(2, 0, 0x05, 0x00, 0x02, 0xD0.toByte(), 0, 0, 0, 0, 0, 1, 0x41)
+
+        // Surface not ready yet: feed initial keyframe + subsequent P-frame
+        assertEquals(emptyList<ByteArray>(), buffer.onIncomingH264Packet(spsPpsIdr, isKeyframe = true, surfaceReady = false))
+        assertEquals(emptyList<ByteArray>(), buffer.onIncomingH264Packet(pFrame1, isKeyframe = false, surfaceReady = false))
+
+        // Once Surface becomes ready on next packet (or flush), buffered SPS+PPS+IDR + P-frames replay in order!
+        val pFrame2 = byteArrayOf(2, 0, 0x05, 0x00, 0x02, 0xD0.toByte(), 0, 0, 0, 0, 0, 1, 0x41)
+        val readyBatch = buffer.onIncomingH264Packet(pFrame2, isKeyframe = false, surfaceReady = true)
+        assertEquals(3, readyBatch.size)
+        assertTrue(readyBatch[0].contentEquals(spsPpsIdr))
+    }
+
+    @Test
+    fun boundedBdrkeyStreamReadAndShellHelpersPreventOomAndStale80x24() {
+        // 1. Oversized stream (> 65_536 bytes) rejected without reading unbounded megabytes
+        val hugeStream = java.io.ByteArrayInputStream(ByteArray(100_000) { 0x41 })
+        var threw = false
+        try {
+            org.banyux.desktopremote.store.AndroidIdentityStore.readBoundedBdrkeyStream(hugeStream)
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("Oversized .bdrkey stream must throw IllegalArgumentException", threw)
+
+        // 2. Soft-IME newline normalization & post-openShell dimension sync calculation
+        assertEquals("\r", org.banyux.desktopremote.ui.ShellInputNormalizer.normalizeCommittedText("\n"))
+        assertEquals(
+            46 to 28,
+            org.banyux.desktopremote.ui.ShellInputNormalizer.pendingResizeAfterOpen(
+                openedCols = 80,
+                openedRows = 24,
+                measuredCols = 46,
+                measuredRows = 28
+            )
+        )
+        assertEquals(
+            null,
+            org.banyux.desktopremote.ui.ShellInputNormalizer.pendingResizeAfterOpen(46, 28, 46, 28)
+        )
     }
 }

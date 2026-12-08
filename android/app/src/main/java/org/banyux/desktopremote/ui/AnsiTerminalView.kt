@@ -161,15 +161,16 @@ class AnsiTerminalView(
 
     private fun handleCommittedText(text: String) {
         resetScrollbackToLive()
-        if ((latchedCtrl || latchedAlt) && text.length == 1) {
+        val normalized = ShellInputNormalizer.normalizeCommittedText(text)
+        if ((latchedCtrl || latchedAlt) && normalized.length == 1) {
             val ctrl = latchedCtrl
             val alt = latchedAlt
             latchedCtrl = false
             latchedAlt = false
             onLatchedModifiersConsumed()
-            onSendSpecialKey(text, ctrl, alt)
+            onSendSpecialKey(normalized, ctrl, alt)
         } else {
-            onSendBytes(text.encodeToByteArray())
+            onSendBytes(normalized.encodeToByteArray())
         }
     }
 

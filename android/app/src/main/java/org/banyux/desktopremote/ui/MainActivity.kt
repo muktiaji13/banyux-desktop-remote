@@ -57,6 +57,7 @@ class MainActivity : Activity() {
 
     private var safCallback: ((Uri?) -> Unit)? = null
     private var receiverRegistered = false
+    private var connectingInFlight = false
 
     private val sessionEndedReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -203,16 +204,8 @@ class MainActivity : Activity() {
                 devicesScreen.refresh()
                 devicesScreen.rootView
             }
-            Tab.SHELL -> {
-                val v = shellScreen.rootView
-                shellScreen.onVisible()
-                v
-            }
-            Tab.DESKTOP -> {
-                val v = desktopScreen.rootView
-                desktopScreen.onHostStart()
-                v
-            }
+            Tab.SHELL -> shellScreen.rootView
+            Tab.DESKTOP -> desktopScreen.rootView
             Tab.FILES -> {
                 transferScreen.refreshSessionLabel()
                 transferScreen.rootView
@@ -229,6 +222,11 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        if (tab == Tab.SHELL) {
+            shellScreen.onVisible()
+        } else if (tab == Tab.DESKTOP) {
+            desktopScreen.onHostStart()
+        }
         for ((t, btn) in navButtons) {
             val active = t == tab
             btn.setTextColor(if (active) StitchTheme.ACCENT_CYAN else StitchTheme.TEXT_MUTED)
@@ -237,14 +235,16 @@ class MainActivity : Activity() {
     }
 
     fun connectAndOpenHost(profile: SavedHostProfile, targetTab: Tab) {
+        if (connectingInFlight) return
         val existingHandle = RemoteSessionService.activeHandle
-        if (existingHandle > 0L && RemoteSessionService.activeHostName == profile.hostName) {
+        if (existingHandle > 0L && RemoteSessionService.activeHostDeviceId == profile.hostDeviceId) {
             switchTab(targetTab)
             return
         }
         if (existingHandle > 0L) {
             RemoteSessionService.disconnectActive(this)
         }
+        connectingInFlight = true
 
         val tunnel = OverlayDetector.detectActiveTunnel(this)
         val ordered = OverlayDetector.orderEndpointsForCurrentNetwork(
@@ -264,18 +264,20 @@ class MainActivity : Activity() {
                     endpointsJson = epsJson,
                     pkcs8Der = id.pkcs8DerBytes(),
                     expectedHostSpki = profile.spkiSha256,
-                    perAttemptTimeoutMs = 1500L
+                    perAttemptTimeoutMs = 1200L
                 )
                 val connectedEp = NativeBridge.connectedEndpoint(handle)
                 handle to connectedEp
             }
             uiHandler.post {
+                connectingInFlight = false
                 res.onSuccess { (handle, connectedEp) ->
                     hideBanner()
                     identityStore.upsertHost(profile.copy(lastEndpoint = connectedEp))
                     RemoteSessionService.startForSession(
                         context = this,
                         handle = handle,
+                        hostDeviceId = profile.hostDeviceId,
                         hostName = profile.hostName,
                         endpoint = connectedEp
                     )

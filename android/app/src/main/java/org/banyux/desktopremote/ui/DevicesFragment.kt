@@ -250,7 +250,7 @@ class DevicesFragment(private val activity: MainActivity) {
                 ).apply { bottomMargin = sp10 }
             }
             val isConnected = RemoteSessionService.activeHandle > 0L &&
-                RemoteSessionService.activeHostName == host.hostName
+                RemoteSessionService.activeHostDeviceId == host.hostDeviceId
             val title = if (isConnected) "${host.hostName}  •  ONLINE" else host.hostName
             card.addView(
                 StitchTheme.titleText(activity, title, 15.5f).apply {

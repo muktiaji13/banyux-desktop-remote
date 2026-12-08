@@ -283,6 +283,10 @@ impl AndroidSessionManager {
         Ok(entry.connected_endpoint.clone())
     }
 
+    pub fn is_session_alive(&self, handle: u64) -> bool {
+        self.get_entry(handle).is_ok()
+    }
+
     pub fn host_device_id(&self, handle: u64) -> Result<String, RemoteError> {
         let entry = self.get_entry(handle)?;
         Ok(entry.host_device_id.clone())
@@ -1074,18 +1078,18 @@ impl AndroidSessionManager {
             .lock()
             .ok()
             .and_then(|mut g| g.take());
+        entry.reader_task.abort();
         if let Ok(rt) = self.runtime() {
-            rt.block_on(async move {
+            rt.spawn(async move {
                 if let Ok(bye) = RawFrame::control_json(&ControlMessage::Goodbye) {
-                    let _ = writer.send_p0(bye).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(50), writer.send_p0(bye)).await;
                 }
                 drop(writer);
                 if let Some(jh) = wt {
-                    let _ = tokio::time::timeout(Duration::from_millis(150), jh).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(100), jh).await;
                 }
             });
         }
-        entry.reader_task.abort();
     }
 }
 
@@ -1200,14 +1204,19 @@ async fn pair_begin_async(
     client_name: &str,
     pairing_code: &str,
 ) -> Result<PairPreview, RemoteError> {
-    let addr = resolve_first_addr(endpoint).await?;
-    let client_cfg = build_pinned_client_config(client_identity, None, ALPN_PAIR)?;
-    let connector = TlsConnector::from(client_cfg);
-    let tcp = TcpStream::connect(addr).await?;
-    let _ = tcp.set_nodelay(true);
-    let server_name = ServerName::try_from("banyux.remote.local")
-        .map_err(|e| RemoteError::Tls(format!("Invalid SNI name: {e}")))?;
-    let mut tls_stream = connector.connect(server_name, tcp).await?;
+    let mut tls_stream = tokio::time::timeout(Duration::from_secs(6), async {
+        let addr = resolve_first_addr(endpoint).await?;
+        let client_cfg = build_pinned_client_config(client_identity, None, ALPN_PAIR)?;
+        let connector = TlsConnector::from(client_cfg);
+        let tcp = TcpStream::connect(addr).await?;
+        let _ = tcp.set_nodelay(true);
+        let server_name = ServerName::try_from("banyux.remote.local")
+            .map_err(|e| RemoteError::Tls(format!("Invalid SNI name: {e}")))?;
+        let tls = connector.connect(server_name, tcp).await?;
+        Ok::<_, RemoteError>(tls)
+    })
+    .await
+    .map_err(|_| RemoteError::Io(format!("Timed out connecting to '{endpoint}'")))??;
 
     let (host_spki_hex, exporter) = {
         let (_, conn) = tls_stream.get_ref();

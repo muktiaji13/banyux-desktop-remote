@@ -193,7 +193,6 @@ class TransferFragment(private val activity: MainActivity) {
             statusText.setTextColor(StitchTheme.DANGER_RED)
             return
         }
-        val detachedFd = pfd.detachFd()
         val policy = overwritePolicyCode
         val scratchPath = activity.cacheDir.absolutePath
 
@@ -210,22 +209,32 @@ class TransferFragment(private val activity: MainActivity) {
             }
         }
 
-        activity.ioExecutor.execute {
-            val res = runCatching {
-                NativeBridge.uploadFd(handle, detachedFd, filename, policy, scratchPath, listener)
-            }
-            activity.uiHandler.post {
-                setTransferActiveUi(false, "")
-                res.onSuccess { savedName ->
-                    progressBar.visibility = View.VISIBLE
-                    progressBar.progress = 1000
-                    statusText.text = "Upload selesai & SHA-256 cocok! Tersimpan sebagai: $savedName"
-                    statusText.setTextColor(StitchTheme.SUCCESS_GREEN)
-                }.onFailure { err ->
-                    statusText.text = "Upload gagal: ${err.message}"
-                    statusText.setTextColor(StitchTheme.DANGER_RED)
+        val submitRes = runCatching {
+            activity.ioExecutor.execute {
+                val res = runCatching {
+                    pfd.use { fdHolder ->
+                        check(NativeBridge.isSessionAlive(handle)) { "Sesi remote sudah terputus." }
+                        val detachedFd = fdHolder.detachFd()
+                        NativeBridge.uploadFd(handle, detachedFd, filename, policy, scratchPath, listener)
+                    }
+                }
+                activity.uiHandler.post {
+                    setTransferActiveUi(false, "")
+                    res.onSuccess { savedName ->
+                        progressBar.visibility = View.VISIBLE
+                        progressBar.progress = 1000
+                        statusText.text = "Upload selesai & SHA-256 cocok! Tersimpan sebagai: $savedName"
+                        statusText.setTextColor(StitchTheme.SUCCESS_GREEN)
+                    }.onFailure { err ->
+                        statusText.text = "Upload gagal: ${err.message}"
+                        statusText.setTextColor(StitchTheme.DANGER_RED)
+                    }
                 }
             }
+        }
+        if (submitRes.isFailure) {
+            runCatching { pfd.close() }
+            setTransferActiveUi(false, "Gagal memulai worker upload.")
         }
     }
 
@@ -262,7 +271,6 @@ class TransferFragment(private val activity: MainActivity) {
             statusText.setTextColor(StitchTheme.DANGER_RED)
             return
         }
-        val detachedFd = pfd.detachFd()
         setTransferActiveUi(true, "Mengunduh $remoteRelPath...")
 
         val listener = object : TransferProgressListener {
@@ -276,23 +284,33 @@ class TransferFragment(private val activity: MainActivity) {
             }
         }
 
-        activity.ioExecutor.execute {
-            val res = runCatching {
-                NativeBridge.downloadFd(handle, remoteRelPath, detachedFd, listener)
-            }
-            activity.uiHandler.post {
-                setTransferActiveUi(false, "")
-                res.onSuccess { writtenBytes ->
-                    progressBar.visibility = View.VISIBLE
-                    progressBar.progress = 1000
-                    statusText.text =
-                        "Download selesai (${formatSize(writtenBytes)}) • SHA-256 terverifikasi!"
-                    statusText.setTextColor(StitchTheme.SUCCESS_GREEN)
-                }.onFailure { err ->
-                    statusText.text = "Download gagal (output dikosongkan demi keamanan): ${err.message}"
-                    statusText.setTextColor(StitchTheme.DANGER_RED)
+        val submitRes = runCatching {
+            activity.ioExecutor.execute {
+                val res = runCatching {
+                    pfd.use { fdHolder ->
+                        check(NativeBridge.isSessionAlive(handle)) { "Sesi remote sudah terputus." }
+                        val detachedFd = fdHolder.detachFd()
+                        NativeBridge.downloadFd(handle, remoteRelPath, detachedFd, listener)
+                    }
+                }
+                activity.uiHandler.post {
+                    setTransferActiveUi(false, "")
+                    res.onSuccess { writtenBytes ->
+                        progressBar.visibility = View.VISIBLE
+                        progressBar.progress = 1000
+                        statusText.text =
+                            "Download selesai (${formatSize(writtenBytes)}) • SHA-256 terverifikasi!"
+                        statusText.setTextColor(StitchTheme.SUCCESS_GREEN)
+                    }.onFailure { err ->
+                        statusText.text = "Download gagal (output dikosongkan demi keamanan): ${err.message}"
+                        statusText.setTextColor(StitchTheme.DANGER_RED)
+                    }
                 }
             }
+        }
+        if (submitRes.isFailure) {
+            runCatching { pfd.close() }
+            setTransferActiveUi(false, "Gagal memulai worker download.")
         }
     }
 

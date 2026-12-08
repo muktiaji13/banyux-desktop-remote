@@ -241,7 +241,7 @@ class SettingsFragment(private val activity: MainActivity) {
                         activity.ioExecutor.execute {
                             val res = runCatching {
                                 val blob = activity.contentResolver.openInputStream(uri)?.use {
-                                    it.readBytes()
+                                    org.banyux.desktopremote.store.AndroidIdentityStore.readBoundedBdrkeyStream(it)
                                 } ?: error("Gagal membaca file .bdrkey")
                                 activity.identityStore.importBdrkeyBytes(blob, pass)
                             }

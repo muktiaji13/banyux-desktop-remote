@@ -125,12 +125,19 @@ impl VtScreen {
         if new_c == self.cols && new_r == self.rows {
             return;
         }
+        self.resize_grid_force(new_c, new_r);
+    }
+
+    fn resize_grid_force(&mut self, new_c: u16, new_r: u16) {
+        let old_r = self.grid.len();
+        let old_c = self.grid.first().map(Vec::len).unwrap_or(0);
         let mut new_grid = Self::blank_grid(new_c, new_r, DEFAULT_BG_ARGB);
-        let copy_r = usize::from(self.rows.min(new_r));
-        let copy_c = usize::from(self.cols.min(new_c));
+        let copy_r = old_r.min(usize::from(new_r));
+        let copy_c = old_c.min(usize::from(new_c));
         for (y, dst_row) in new_grid.iter_mut().enumerate().take(copy_r) {
             if let Some(src_row) = self.grid.get(y) {
-                dst_row[..copy_c].copy_from_slice(&src_row[..copy_c]);
+                let row_copy = copy_c.min(src_row.len());
+                dst_row[..row_copy].copy_from_slice(&src_row[..row_copy]);
             }
         }
         self.cols = new_c;
@@ -437,11 +444,11 @@ impl VtScreen {
         self.wrap_pending = false;
         match final_ch {
             'A' => self.cursor_row = self.cursor_row.saturating_sub(p0(1)),
-            'B' => self.cursor_row = (self.cursor_row + p0(1)).min(self.rows - 1),
-            'C' => self.cursor_col = (self.cursor_col + p0(1)).min(self.cols - 1),
+            'B' => self.cursor_row = self.cursor_row.saturating_add(p0(1)).min(self.rows - 1),
+            'C' => self.cursor_col = self.cursor_col.saturating_add(p0(1)).min(self.cols - 1),
             'D' => self.cursor_col = self.cursor_col.saturating_sub(p0(1)),
             'E' => {
-                self.cursor_row = (self.cursor_row + p0(1)).min(self.rows - 1);
+                self.cursor_row = self.cursor_row.saturating_add(p0(1)).min(self.rows - 1);
                 self.cursor_col = 0;
             }
             'F' => {
@@ -513,7 +520,7 @@ impl VtScreen {
             self.in_alt_screen = false;
             if let Some(saved) = self.alt_saved.take() {
                 self.grid = saved.grid;
-                self.resize(self.cols, self.rows);
+                self.resize_grid_force(self.cols, self.rows);
                 self.cursor_col = saved.cursor_col.min(self.cols - 1);
                 self.cursor_row = saved.cursor_row.min(self.rows - 1);
                 self.cur_fg = saved.cur_fg;

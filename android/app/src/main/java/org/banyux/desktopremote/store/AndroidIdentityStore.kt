@@ -267,5 +267,24 @@ class AndroidIdentityStore(private val context: Context) {
         private const val GCM_IV_BYTES = 12
         private const val PREF_VPN_REMINDER = "vpn_exit_reminder"
         private const val PREF_NICKNAME = "device_nickname"
+        const val MAX_BDRKEY_BYTES = 65_536
+
+        fun readBoundedBdrkeyStream(input: java.io.InputStream): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            val chunk = ByteArray(4096)
+            var total = 0
+            while (true) {
+                val n = input.read(chunk)
+                if (n <= 0) break
+                total += n
+                if (total > MAX_BDRKEY_BYTES) {
+                    throw IllegalArgumentException(
+                        "File melebihi batas ukuran maksimum .bdrkey ($MAX_BDRKEY_BYTES bytes)"
+                    )
+                }
+                out.write(chunk, 0, n)
+            }
+            return out.toByteArray()
+        }
     }
 }
