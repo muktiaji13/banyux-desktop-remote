@@ -10,11 +10,12 @@
 #include <wels/codec_api.h>
 #include <zstd.h>
 
-int bdr_tj_compress_rgba(
+int bdr_tj_compress_rgba_ex(
     const uint8_t *rgba,
     int width,
     int pitch,
     int height,
+    int use_420,
     int quality,
     uint8_t *out_buf,
     size_t out_cap,
@@ -29,6 +30,7 @@ int bdr_tj_compress_rgba(
     }
     unsigned char *jpeg_buf = NULL;
     unsigned long jpeg_size = 0;
+    int subsamp = use_420 ? TJSAMP_420 : TJSAMP_444;
     int rc = tjCompress2(
         h,
         rgba,
@@ -38,7 +40,7 @@ int bdr_tj_compress_rgba(
         TJPF_RGBA,
         &jpeg_buf,
         &jpeg_size,
-        TJSAMP_444,
+        subsamp,
         quality,
         TJFLAG_FASTDCT
     );
@@ -54,6 +56,19 @@ int bdr_tj_compress_rgba(
     tjFree(jpeg_buf);
     tjDestroy(h);
     return 0;
+}
+
+int bdr_tj_compress_rgba(
+    const uint8_t *rgba,
+    int width,
+    int pitch,
+    int height,
+    int quality,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+    return bdr_tj_compress_rgba_ex(rgba, width, pitch, height, 0, quality, out_buf, out_cap, out_len);
 }
 
 int bdr_tj_decompress_rgba(

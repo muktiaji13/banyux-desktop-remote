@@ -8,11 +8,12 @@ use std::ffi::{c_int, c_void};
 use std::ptr;
 
 extern "C" {
-    fn bdr_tj_compress_rgba(
+    fn bdr_tj_compress_rgba_ex(
         rgba: *const u8,
         width: c_int,
         pitch: c_int,
         height: c_int,
+        use_420: c_int,
         quality: c_int,
         out_buf: *mut u8,
         out_cap: usize,
@@ -263,17 +264,16 @@ impl FrameEncoder for DirtyTilesEncoder {
             let rw = u32::from(r.width).min(width - rx).max(1);
             let rh = u32::from(r.height).min(height - ry).max(1);
 
-            let mut sub_rgba = vec![0u8; (rw * rh * 4) as usize];
-            for row in 0..rh {
-                let src_off = (((ry + row) * width + rx) * 4) as usize;
-                let dst_off = ((row * rw) * 4) as usize;
-                let row_bytes = (rw * 4) as usize;
-                sub_rgba[dst_off..dst_off + row_bytes]
-                    .copy_from_slice(&rgba[src_off..src_off + row_bytes]);
-            }
-
             let use_zstd = rw * rh <= 64 * 64;
             let (tile_kind, tile_len) = if use_zstd {
+                let mut sub_rgba = vec![0u8; (rw * rh * 4) as usize];
+                for row in 0..rh {
+                    let src_off = (((ry + row) * width + rx) * 4) as usize;
+                    let dst_off = ((row * rw) * 4) as usize;
+                    let row_bytes = (rw * 4) as usize;
+                    sub_rgba[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&rgba[src_off..src_off + row_bytes]);
+                }
                 let mut out_len: usize = 0;
                 let rc = unsafe {
                     bdr_zstd_compress_buf(
@@ -289,14 +289,25 @@ impl FrameEncoder for DirtyTilesEncoder {
                 }
                 (TILE_ZSTD_LOSSLESS, out_len)
             } else {
+                // Zero-copy strided TurboJPEG directly from source RGBA buffer;
+                // large window/fullscreen updates (>384x384) use 4:2:0 to halve Tailscale wire size.
+                let strided_offset = (((ry * width) + rx) * 4) as usize;
+                let strided_ptr = unsafe { rgba.as_ptr().add(strided_offset) };
+                let full_pitch = (width * 4) as c_int;
+                let use_420: c_int = c_int::from(rw * rh > 384 * 384);
                 let mut out_len: usize = 0;
-                let mut q = c_int::from(self.quality);
+                let mut q = if use_420 != 0 {
+                    c_int::from(self.quality.min(74))
+                } else {
+                    c_int::from(self.quality)
+                };
                 let mut rc = unsafe {
-                    bdr_tj_compress_rgba(
-                        sub_rgba.as_ptr(),
+                    bdr_tj_compress_rgba_ex(
+                        strided_ptr,
                         rw as c_int,
-                        (rw * 4) as c_int,
+                        full_pitch,
                         rh as c_int,
+                        use_420,
                         q,
                         self.scratch.as_mut_ptr(),
                         self.scratch.len(),
@@ -306,11 +317,12 @@ impl FrameEncoder for DirtyTilesEncoder {
                 if rc != 0 {
                     q = 45;
                     rc = unsafe {
-                        bdr_tj_compress_rgba(
-                            sub_rgba.as_ptr(),
+                        bdr_tj_compress_rgba_ex(
+                            strided_ptr,
                             rw as c_int,
-                            (rw * 4) as c_int,
+                            full_pitch,
                             rh as c_int,
+                            1,
                             q,
                             self.scratch.as_mut_ptr(),
                             self.scratch.len(),

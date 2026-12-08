@@ -24,9 +24,21 @@ pub struct CapturedFrame {
     pub is_full_frame: bool,
 }
 
+#[derive(Debug)]
+pub struct CapturedFrameRef<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+    pub damage_rects: Vec<DamageRect>,
+    pub is_full_frame: bool,
+}
+
 pub trait DesktopCaptureBackend: Send {
     fn dimensions(&self) -> (u32, u32);
     fn capture_next_dirty(&mut self) -> Result<Option<CapturedFrame>, RemoteError>;
+    fn capture_next_dirty_borrowed(
+        &mut self,
+    ) -> Result<Option<CapturedFrameRef<'_>>, RemoteError>;
 }
 
 pub fn open_capture_backend_for_caps(
@@ -72,11 +84,23 @@ impl AdaptiveStreamGovernor {
     }
 
     pub fn observe_encode_cycle(&mut self, started: Instant, dropped_backpressure: bool) {
+        self.observe_frame_cycle(started, dropped_backpressure, false);
+    }
+
+    pub fn observe_frame_cycle(
+        &mut self,
+        started: Instant,
+        dropped_backpressure: bool,
+        is_keyframe: bool,
+    ) {
+        if is_keyframe && !dropped_backpressure {
+            return;
+        }
         let budget = self.frame_interval();
-        if dropped_backpressure || started.elapsed() > budget {
-            self.current_fps = (self.current_fps.saturating_sub(3)).max(5);
+        if dropped_backpressure || started.elapsed() > budget.saturating_mul(2) {
+            self.current_fps = (self.current_fps.saturating_sub(2)).max(8);
         } else if self.current_fps < self.target_fps {
-            self.current_fps = (self.current_fps + 1).min(self.target_fps);
+            self.current_fps = (self.current_fps + 2).min(self.target_fps);
         }
     }
 }

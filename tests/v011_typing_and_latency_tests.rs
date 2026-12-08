@@ -1,13 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+use banyux_remote_host::server::HostServer;
+use banyux_remote_jni::dirty_tiles_android::{AndroidDirtyTilesCompositor, DirtyBounds};
+use banyux_remote_jni::session_core::AndroidSessionManager;
+use remote_backends::capture::{AdaptiveStreamGovernor, DamageRect, DesktopCaptureBackend};
+use remote_backends::codec::{create_encoder, CodecKind};
 use remote_backends::probe::fast_cached_session_lock_state;
+use remote_backends::x11_capture::{draw_solid_rect_on_x11_root, X11CaptureBackend};
 use remote_backends::x11_input::{query_x11_pointer_and_key_state, X11InputInjector};
+use remote_core::audit::SecurityAuditLog;
+use remote_core::config::ConfigStore;
 use remote_core::error::RemoteError;
+use remote_core::identity::IdentityStore;
+use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::{InputEvent, MAX_KEY_TAP_MODIFIERS, MAX_TYPE_TEXT_BYTES};
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::ptr;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const XK_SHIFT_L: u32 = 0xFFE1;
 const XK_ALT_L: u32 = 0xFFE9;
@@ -205,5 +216,251 @@ fn fast_cached_lock_state_never_blocks_caller_thread() {
         elapsed.as_millis() < 15,
         "1,000 calls to fast_cached_session_lock_state must complete in < 15ms (took {:?})",
         elapsed
+    );
+}
+
+#[test]
+fn multi_rect_xdamage_keeps_disjoint_corners_separate() {
+    if std::env::var_os("DISPLAY").is_none() {
+        panic!("DISPLAY must be set (run under xvfb-run)");
+    }
+
+    let mut cap = X11CaptureBackend::open_default().expect("open X11CaptureBackend");
+    let (w, h) = cap.dimensions();
+    // Drain initial full snapshot
+    let initial = cap
+        .capture_next_dirty_borrowed()
+        .expect("initial poll")
+        .expect("initial full frame");
+    assert!(initial.is_full_frame);
+
+    // Draw two tiny disjoint rectangles at opposite corners of the screen
+    draw_solid_rect_on_x11_root(10, 10, 24, 24, 0x00FF_2244).expect("draw top-left");
+    let br_x = (w.saturating_sub(40)) as i32;
+    let br_y = (h.saturating_sub(40)) as i32;
+    draw_solid_rect_on_x11_root(br_x, br_y, 24, 24, 0x0022_CC88).expect("draw bottom-right");
+
+    let dirty = cap
+        .capture_next_dirty_borrowed()
+        .expect("delta poll")
+        .expect("delta frame present");
+    assert!(!dirty.is_full_frame);
+    assert!(
+        dirty.damage_rects.len() >= 2,
+        "Expected >= 2 separate XDamage rects for opposite corners, got {:?}",
+        dirty.damage_rects
+    );
+
+    let total_dirty_area: u64 = dirty
+        .damage_rects
+        .iter()
+        .map(|r| u64::from(r.width) * u64::from(r.height))
+        .sum();
+    let screen_area = u64::from(w) * u64::from(h);
+    assert!(
+        total_dirty_area * 10 < screen_area,
+        "Disjoint corner rects must stay compact (<10% of screen), got {total_dirty_area} vs {screen_area}"
+    );
+
+    // Verify BGRA -> RGBA conversion occurred accurately inside both damaged corner rectangles
+    let tl_off = ((15 * w + 15) * 4) as usize;
+    assert_eq!(
+        &dirty.rgba[tl_off..tl_off + 4],
+        &[0xFF, 0x22, 0x44, 0xFF],
+        "Top-left damaged pixel must be converted to RGBA"
+    );
+    let br_px_x = (br_x as u32) + 5;
+    let br_px_y = (br_y as u32) + 5;
+    let br_off = ((br_px_y * w + br_px_x) * 4) as usize;
+    assert_eq!(
+        &dirty.rgba[br_off..br_off + 4],
+        &[0x22, 0xCC, 0x88, 0xFF],
+        "Bottom-right damaged pixel must be converted to RGBA"
+    );
+}
+
+#[test]
+fn coalesced_dirty_tiles_drains_all_queued_deltas_and_tracks_union_bounds() {
+    let mut enc = create_encoder(CodecKind::DirtyTiles, 128, 128, 85).expect("encoder");
+    let mut img = vec![10u8; 128 * 128 * 4];
+
+    let kf = enc
+        .encode_rgba(
+            &img,
+            128,
+            128,
+            &[DamageRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            }],
+            true,
+        )
+        .expect("kf");
+
+    // Delta 1 at (4, 6, 16x16) = R=200
+    for y in 6..22 {
+        for x in 4..20 {
+            img[(y * 128 + x) * 4] = 200;
+        }
+    }
+    let d1 = enc
+        .encode_rgba(
+            &img,
+            128,
+            128,
+            &[DamageRect {
+                x: 4,
+                y: 6,
+                width: 16,
+                height: 16,
+            }],
+            false,
+        )
+        .expect("d1");
+
+    // Delta 2 at (80, 90, 20x18) = G=210
+    for y in 90..108 {
+        for x in 80..100 {
+            img[(y * 128 + x) * 4 + 1] = 210;
+        }
+    }
+    let d2 = enc
+        .encode_rgba(
+            &img,
+            128,
+            128,
+            &[DamageRect {
+                x: 80,
+                y: 90,
+                width: 20,
+                height: 18,
+            }],
+            false,
+        )
+        .expect("d2");
+
+    let mut comp = AndroidDirtyTilesCompositor::new();
+    // Apply initial full keyframe (uses mock 128x128 JPEG callback returning 10u8)
+    let (cw, ch, kf_bounds) = comp
+        .apply_wire_packet_bounds(&kf.to_wire_bytes(), |_, tw, th| {
+            Ok(vec![10u8; (tw * th * 4) as usize])
+        })
+        .expect("apply kf");
+    assert_eq!((cw, ch), (128, 128));
+    assert_eq!(
+        kf_bounds,
+        DirtyBounds {
+            x: 0,
+            y: 0,
+            width: 128,
+            height: 128
+        }
+    );
+
+    // Apply two disjoint Zstd lossless delta tiles and union their bounds
+    let (_, _, b1) = comp
+        .apply_wire_packet_bounds(&d1.to_wire_bytes(), |_, _, _| Ok(Vec::new()))
+        .expect("apply d1");
+    let (_, _, b2) = comp
+        .apply_wire_packet_bounds(&d2.to_wire_bytes(), |_, _, _| Ok(Vec::new()))
+        .expect("apply d2");
+    let union = b1.union(b2);
+    assert_eq!(
+        union,
+        DirtyBounds {
+            x: 4,
+            y: 6,
+            width: 96,  // 4..100
+            height: 102 // 6..108
+        }
+    );
+    assert_eq!(comp.rgba_bytes()[(10 * 128 + 10) * 4], 200);
+    assert_eq!(comp.rgba_bytes()[(95 * 128 + 85) * 4 + 1], 210);
+
+    // Also verify live end-to-end session poll_coalesced_dirty_tiles wakes promptly via Condvar
+    if std::env::var_os("DISPLAY").is_some() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let store_cfg = ConfigStore::open(tmp.path().join("cfg")).unwrap();
+        let audit = SecurityAuditLog::open(tmp.path().join("logs/sec.log")).unwrap();
+        let host_id = IdentityStore::load_or_create_file_only(&tmp.path().join("hid")).unwrap();
+        let (addr, ticket_code, srv_jh) = rt.block_on(async {
+            let server = HostServer::bind_with_store(
+                ([127, 0, 0, 1], 0).into(),
+                host_id.clone(),
+                store_cfg,
+                audit,
+            )
+            .await
+            .unwrap();
+            let addr = server.local_addr();
+            let ctrl = server.controller();
+            ctrl.set_pairing_approver(Arc::new(|_| Some(PermissionsMask::all())));
+            let ticket = ctrl.issue_pairing_code(Duration::from_secs(60));
+            let jh = tokio::spawn(async move { server.serve().await });
+            (addr, ticket.code, jh)
+        });
+
+        let id_json = AndroidSessionManager::generate_identity_json().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&id_json).unwrap();
+        let hex = parsed["pkcs8_hex"].as_str().unwrap();
+        let der: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+
+        let mgr = AndroidSessionManager::global();
+        let prev = mgr
+            .pair_begin(&addr.to_string(), &der, "Android-Perf", &ticket_code)
+            .unwrap();
+        let handle = mgr
+            .connect_endpoints(&[addr.to_string()], &der, &prev.host_spki_sha256, 1500)
+            .unwrap();
+        let (sw, sh, scodec) = mgr.start_desktop_stream(handle, 1, 30, 75).unwrap();
+        assert_eq!(scodec, 1);
+        assert!(sw > 0 && sh > 0);
+
+        let mut blitted_dims = (0u32, 0u32);
+        let coalesced = mgr
+            .poll_coalesced_dirty_tiles(
+                handle,
+                1500,
+                |_, tw, th| Ok(vec![88u8; (tw * th * 4) as usize]),
+                |rgba, fw, fh, dirty| {
+                    assert_eq!(rgba.len(), (fw * fh * 4) as usize);
+                    assert!(dirty.width > 0 && dirty.height > 0);
+                    blitted_dims = (fw, fh);
+                    Ok(())
+                },
+            )
+            .expect("poll_coalesced_dirty_tiles")
+            .expect("initial coalesced frame received");
+        assert_eq!((coalesced.width, coalesced.height), (sw, sh));
+        assert_eq!(blitted_dims, (sw, sh));
+
+        mgr.disconnect(handle);
+        srv_jh.abort();
+    }
+}
+
+#[test]
+fn adaptive_governor_does_not_down_throttle_on_initial_keyframe() {
+    let mut gov = AdaptiveStreamGovernor::new(30, 75);
+    assert_eq!(gov.scale_percent(), 75);
+    assert_eq!(gov.frame_interval(), Duration::from_millis(33));
+
+    // Simulate a 120ms initial full-screen keyframe encode without socket drop
+    let slow_t0 = Instant::now() - Duration::from_millis(120);
+    gov.observe_frame_cycle(slow_t0, false, true);
+    assert_eq!(
+        gov.frame_interval(),
+        Duration::from_millis(33),
+        "Initial keyframe spike must not down-throttle target 30 FPS stream"
     );
 }
