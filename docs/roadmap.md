@@ -8,6 +8,7 @@
 - `Desktop Mode` for X11 (`MIT-SHM` `IPC_RMID` + `XDamage` + `XFixes` + `XTest` with RAII stuck-key auto-release, `DirtyTiles` TurboJPEG 4:4:4 + Zstd, and `OpenH264`), single-viewer lease with same-device preemption, and opt-in `<= 256 KiB` UTF-8 clipboard sync.
 - `64 KiB` chunked encrypted file transfer with step-by-step `openat(..., O_NOFOLLOW)` sandboxing, dotdir guard, and SHA-256 verification.
 - Native GTK4 Stitch GUI (`banyux-remote-gtk`) with embedded `vte-2.91-gtk4` terminal, `gdk::MemoryTexture` desktop viewer, `0` idle timers, CLI (`banyux-remote`), Arch `PKGBUILD`, Debian `.deb`, and disabled-by-default `systemd --user` service.
+- Native Android Companion APK (`org.banyux.desktopremote` `v0.1.0`, `6.8 MiB` multi-ABI `arm64-v8a` + `x86_64`): Hybrid Rust JNI (`crates/remote-android-ffi`) + Stitch Kotlin Views, hardware Android Keystore `AES-256-GCM`, portable `.bdrkey` anti-lockout backup, Option A Smart LAN + Tailscale companion, `Canvas` VT100 terminal with mobile extra-keys bar, Virtual Trackpad + Direct Touch + hardware `MediaCodec` H.264 & `DirtyTiles`, SAF `64 KiB` streaming file transfer, and `0` idle background services.
 
 ---
 

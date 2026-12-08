@@ -28,10 +28,12 @@ Licensed under **GPL-3.0-or-later** (`Copyright (C) 2026 Mukutist`).
 
 | Path | Target | Description |
 | :--- | :--- | :--- |
-| `crates/remote-core` | `remote-core` (lib) | `BDR-Proto v1` framing, 3-tier priority writer, Ed25519 SPKI mTLS, TLS exporter pairing, `O_NOFOLLOW` transfer sandbox, VPN/LAN interface discovery, TOML config & `0600` security audit log |
+| `crates/remote-core` | `remote-core` (lib) | `BDR-Proto v1` framing, 3-tier priority writer, Ed25519 SPKI mTLS, TLS exporter pairing, `.bdrkey` AEAD identity backup, `O_NOFOLLOW` transfer sandbox, VPN/LAN interface discovery, TOML config & `0600` security audit log |
 | `crates/remote-backends` | `remote-backends` (lib) | Linux PTY session manager, X11/Wayland session probe, X11 `MIT-SHM`+`XDamage` capture, `TurboJPEG`+`Zstd` & `OpenH264` codecs, X11 `XTest` injector with stuck-key auto-release |
+| `crates/remote-android-ffi` | `libbanyux_remote_jni.so` (`cdylib`/`rlib`) | Android JNI C ABI bridge (`0` proc-macro bloat, `catch_unwind` guarded), pure-Rust VT100/ANSI/TrueColor terminal engine, `ruzstd` `DirtyTiles` RGBA compositor, multi-endpoint fallback session manager, and `O(1)`-RAM FD streaming transfer |
 | `apps/host-service` | `banyux-remote-host` (bin) | User-session host daemon (refuses `geteuid() == 0`), single-viewer Desktop Mode lease manager, live revocation controller, and `0600` `SO_PEERCRED` Unix control socket |
 | `apps/desktop-client` | `banyux-remote` & `banyux-remote-gtk` (bins) | Raw-termios CLI client (`doctor`, `pair`, `ping`, `shell`, `upload`, `download`) and native GTK4 Stitch GUI client (`Devices`, `Shell Only` VTE4, `Desktop Mode`, `File Transfer`, `Settings & Host`) |
+| `android/` | `org.banyux.desktopremote` (`.apk`) | Native Kotlin Android `8.0+` Stitch companion client (`6.8 MiB` multi-ABI APK: Keystore `AES-256-GCM`, Smart LAN/Tailscale companion, Canvas VT100 shell + extra-keys bar, Virtual Trackpad + hardware `MediaCodec` H.264 & `DirtyTiles`, SAF streaming transfer, and `.bdrkey` backup/restore) |
 
 ---
 
@@ -72,6 +74,10 @@ xvfb-run -a cargo test --features gtk-ui -- --test-threads=1
 
 # Build stripped, path-remapped release binaries + Debian .deb + portable tarball
 bash scripts/build-deb.sh
+
+# Build native Android companion APK (arm64-v8a + x86_64 -> dist/android/banyux-remote-v0.1.0-debug.apk)
+bash scripts/setup-android-sdk.sh
+bash scripts/build-android-apk.sh
 ```
 
 ---
@@ -103,6 +109,7 @@ systemctl --user enable --now banyux-remote-host.service
 
 ## Documentation Index
 
+- [Step-by-Step User Guide (Linux Host, Android APK, Tailscale & `.bdrkey`)](docs/user-guide.md)
 - [Architecture Overview](docs/architecture.md)
 - [Wire Protocol (`BDR-Proto v1`)](docs/protocol.md)
 - [Security Model & Threat Mitigations](docs/security.md)

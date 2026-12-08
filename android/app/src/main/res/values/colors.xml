@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bdr_bg_canvas">#0B1220</color>
+    <color name="bdr_bg_surface">#0F172A</color>
+    <color name="bdr_bg_elevated">#1E293B</color>
+    <color name="bdr_accent_cyan">#38BDF8</color>
+    <color name="bdr_primary_blue">#2563EB</color>
+    <color name="bdr_text_primary">#F8FAFC</color>
+    <color name="bdr_text_muted">#94A3B8</color>
+    <color name="bdr_success_green">#22C55E</color>
+    <color name="bdr_danger_red">#DC2626</color>
+</resources>

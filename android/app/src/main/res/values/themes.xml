@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.BanyuxRemote" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/bdr_bg_canvas</item>
+        <item name="android:statusBarColor">@color/bdr_bg_canvas</item>
+        <item name="android:navigationBarColor">@color/bdr_bg_surface</item>
+        <item name="android:colorPrimary">@color/bdr_primary_blue</item>
+        <item name="android:colorAccent">@color/bdr_accent_cyan</item>
+        <item name="android:textColorPrimary">@color/bdr_text_primary</item>
+        <item name="android:textColorSecondary">@color/bdr_text_muted</item>
+    </style>
+</resources>
