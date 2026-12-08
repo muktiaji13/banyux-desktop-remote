@@ -4,6 +4,7 @@
 use crate::wayland_portal::probe_wayland_portal_summary;
 use serde::{Deserialize, Serialize};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -113,6 +114,63 @@ pub fn probe_desktop_session_with_env(
     }
 }
 
+fn encode_lock_state(st: LockState) -> u8 {
+    match st {
+        LockState::Unlocked => 1,
+        LockState::LockedSameVt => 2,
+        LockState::LockedOnSeparateGreeterVt => 3,
+    }
+}
+
+fn decode_lock_state(raw: u8) -> Option<LockState> {
+    match raw {
+        1 => Some(LockState::Unlocked),
+        2 => Some(LockState::LockedSameVt),
+        3 => Some(LockState::LockedOnSeparateGreeterVt),
+        _ => None,
+    }
+}
+
+/// Non-blocking O(1) atomic lock-state check for hot input/capture loops.
+/// Initializes once and refreshes asynchronously in a background thread every 1500 ms.
+pub fn fast_cached_session_lock_state() -> LockState {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    static LAST_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+    let epoch = EPOCH.get_or_init(Instant::now);
+    let now_ms = epoch.elapsed().as_millis() as u64;
+
+    if let Some(current) = decode_lock_state(STATE.load(Ordering::Acquire)) {
+        let last_ms = LAST_REFRESH_MS.load(Ordering::Acquire);
+        if now_ms.saturating_sub(last_ms) >= 1_500
+            && REFRESHING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            let epoch_ref = *epoch;
+            let _ = std::thread::Builder::new()
+                .name("bdr-lock-probe".to_string())
+                .spawn(move || {
+                    let fresh = query_loginctl_lock_state();
+                    STATE.store(encode_lock_state(fresh), Ordering::Release);
+                    LAST_REFRESH_MS.store(
+                        epoch_ref.elapsed().as_millis() as u64,
+                        Ordering::Release,
+                    );
+                    REFRESHING.store(false, Ordering::Release);
+                });
+        }
+        return current;
+    }
+
+    let initial = query_loginctl_lock_state();
+    STATE.store(encode_lock_state(initial), Ordering::Release);
+    LAST_REFRESH_MS.store(epoch.elapsed().as_millis() as u64, Ordering::Release);
+    initial
+}
+
 pub fn cached_session_lock_state() -> LockState {
     static CACHE: OnceLock<Mutex<Option<(Instant, LockState)>>> = OnceLock::new();
     let mtx = CACHE.get_or_init(|| Mutex::new(None));
@@ -131,30 +189,35 @@ pub fn cached_session_lock_state() -> LockState {
 }
 
 fn resolve_graphical_session_id() -> Option<String> {
-    if let Some(id) = std::env::var("XDG_SESSION_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        return Some(id);
-    }
-    let uid = unsafe { libc::geteuid() }.to_string();
-    let out = Command::new("loginctl")
-        .args(["list-sessions", "--no-legend"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let txt = String::from_utf8_lossy(&out.stdout);
-    for line in txt.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 2 && cols[1] == uid {
-            return Some(cols[0].to_string());
-        }
-    }
-    None
+    static CACHED_ID: OnceLock<Option<String>> = OnceLock::new();
+    CACHED_ID
+        .get_or_init(|| {
+            if let Some(id) = std::env::var("XDG_SESSION_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(id);
+            }
+            let uid = unsafe { libc::geteuid() }.to_string();
+            let out = Command::new("loginctl")
+                .args(["list-sessions", "--no-legend"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 2 && cols[1] == uid {
+                    return Some(cols[0].to_string());
+                }
+            }
+            None
+        })
+        .clone()
 }
 
 fn query_loginctl_lock_state() -> LockState {

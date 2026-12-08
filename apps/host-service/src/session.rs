@@ -6,7 +6,9 @@ use remote_backends::capture::{
     open_capture_backend_for_caps, AdaptiveStreamGovernor, DamageRect, DesktopCaptureBackend,
 };
 use remote_backends::codec::{create_encoder, CodecKind, FrameEncoder};
-use remote_backends::probe::{cached_session_lock_state, probe_desktop_session, LockState};
+use remote_backends::probe::{
+    fast_cached_session_lock_state, probe_desktop_session, LockState,
+};
 use remote_backends::pty::PtySession;
 use remote_backends::x11_input::{evaluate_input_lock_gate, X11InputInjector};
 use remote_core::config::HostConfig;
@@ -387,10 +389,10 @@ async fn handle_desktop_input_frame(
         return Ok(());
     }
 
-    let caps = probe_desktop_session();
-    if let Err(lock_err) =
-        evaluate_input_lock_gate(caps.lock_state, host_cfg.allow_desktop_when_locked)
-    {
+    if let Err(lock_err) = evaluate_input_lock_gate(
+        fast_cached_session_lock_state(),
+        host_cfg.allow_desktop_when_locked,
+    ) {
         *input_injector = None;
         if want_reply {
             return send_input_error(writer, sid, &lock_err).await;
@@ -702,8 +704,11 @@ fn spawn_desktop_capture_worker(
             && control
                 .permissions()
                 .contains(PermissionsMask::DESKTOP_VIEW)
-            && evaluate_input_lock_gate(cached_session_lock_state(), allow_desktop_when_locked)
-                .is_ok()
+            && evaluate_input_lock_gate(
+                fast_cached_session_lock_state(),
+                allow_desktop_when_locked,
+            )
+            .is_ok()
         {
             let cycle_t0 = Instant::now();
             match capture.capture_next_dirty() {
