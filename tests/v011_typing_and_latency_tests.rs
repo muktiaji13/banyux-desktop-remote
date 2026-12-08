@@ -177,9 +177,8 @@ fn type_text_and_key_tap_wire_validation_and_x11_atomic_injection() {
                 if ks == c_ulong::from(XK_TAB) && (ev.xkey.state & 0x08) != 0 {
                     saw_alt_tab = true;
                 } else if n > 0 {
-                    for i in 0..(n as usize) {
-                        let ch = (buf[i] as u8) as char;
-                        received.push(ch);
+                    for &b in buf.iter().take(n as usize) {
+                        received.push((b as u8) as char);
                     }
                 }
             }
@@ -463,4 +462,135 @@ fn adaptive_governor_does_not_down_throttle_on_initial_keyframe() {
         Duration::from_millis(33),
         "Initial keyframe spike must not down-throttle target 30 FPS stream"
     );
+}
+
+#[test]
+fn bridged_xdamage_clusters_never_overlap_and_force_full_resyncs_cleanly() {
+    if std::env::var_os("DISPLAY").is_none() {
+        panic!("DISPLAY must be set (run under xvfb-run)");
+    }
+
+    let mut cap = X11CaptureBackend::open_default().expect("open X11CaptureBackend");
+    let (w, h) = cap.dimensions();
+    let _ = cap.capture_next_dirty_borrowed().expect("initial");
+
+    // Draw two nearby clusters separated by 50px (> 32px merge_pad), then a bridging rect spanning both!
+    draw_solid_rect_on_x11_root(100, 100, 20, 20, 0x00AA_1122).expect("r1");
+    draw_solid_rect_on_x11_root(170, 100, 20, 20, 0x0011_AA22).expect("r2");
+    draw_solid_rect_on_x11_root(110, 100, 70, 20, 0x0022_11AA).expect("bridge");
+
+    let dirty = cap
+        .capture_next_dirty_borrowed()
+        .expect("poll bridged")
+        .expect("bridged dirty frame");
+
+    // Verify ZERO pairwise overlap between any two returned damage_rects
+    for i in 0..dirty.damage_rects.len() {
+        for j in (i + 1)..dirty.damage_rects.len() {
+            let a = dirty.damage_rects[i];
+            let b = dirty.damage_rects[j];
+            let ax2 = u32::from(a.x) + u32::from(a.width);
+            let ay2 = u32::from(a.y) + u32::from(a.height);
+            let bx2 = u32::from(b.x) + u32::from(b.width);
+            let by2 = u32::from(b.y) + u32::from(b.height);
+            let overlaps =
+                u32::from(a.x) < bx2 && ax2 > u32::from(b.x) && u32::from(a.y) < by2 && ay2 > u32::from(b.y);
+            assert!(
+                !overlaps,
+                "Returned XDamage clusters must never overlap: {a:?} vs {b:?}"
+            );
+        }
+    }
+
+    // Even with 0 new XDamage events, force_full=true must produce a full (0,0,w,h) resync frame
+    let resync = cap
+        .capture_next_dirty_borrowed_with_full(true)
+        .expect("force_full resync")
+        .expect("resync frame must be emitted even when static");
+    assert!(resync.is_full_frame);
+    assert_eq!(
+        resync.damage_rects,
+        vec![DamageRect {
+            x: 0,
+            y: 0,
+            width: w as u16,
+            height: h as u16,
+        }]
+    );
+}
+
+#[test]
+fn compositor_dimensions_reports_latest_size_after_queue_drain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let store_cfg = ConfigStore::open(tmp.path().join("cfg")).unwrap();
+    let audit = SecurityAuditLog::open(tmp.path().join("logs/sec.log")).unwrap();
+    let host_id = IdentityStore::load_or_create_file_only(&tmp.path().join("hid")).unwrap();
+    let (addr, ticket_code, srv_jh) = rt.block_on(async {
+        let server = HostServer::bind_with_store(
+            ([127, 0, 0, 1], 0).into(),
+            host_id.clone(),
+            store_cfg,
+            audit,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let ctrl = server.controller();
+        ctrl.set_pairing_approver(Arc::new(|_| Some(PermissionsMask::all())));
+        let ticket = ctrl.issue_pairing_code(Duration::from_secs(60));
+        let jh = tokio::spawn(async move { server.serve().await });
+        (addr, ticket.code, jh)
+    });
+
+    let id_json = AndroidSessionManager::generate_identity_json().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&id_json).unwrap();
+    let hex = parsed["pkcs8_hex"].as_str().unwrap();
+    let der: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+
+    let mgr = AndroidSessionManager::global();
+    let prev = mgr
+        .pair_begin(&addr.to_string(), &der, "Android-Dim", &ticket_code)
+        .unwrap();
+    let handle = mgr
+        .connect_endpoints(&[addr.to_string()], &der, &prev.host_spki_sha256, 1500)
+        .unwrap();
+
+    let mut enc = create_encoder(CodecKind::DirtyTiles, 64, 48, 85).unwrap();
+    let solid = vec![77u8; 64 * 48 * 4];
+    let pkt = enc
+        .encode_rgba(
+            &solid,
+            64,
+            48,
+            &[DamageRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 48,
+            }],
+            true,
+        )
+        .unwrap();
+    let raw_pkt = banyux_remote_jni::session_core::RawVideoPacket {
+        codec_id: 1,
+        is_keyframe: true,
+        width: 64,
+        height: 48,
+        wire_bytes: pkt.to_wire_bytes(),
+    };
+    let _ = mgr
+        .composite_dirty_tiles_rgba(handle, &raw_pkt, |_, _, _| Ok(Vec::new()))
+        .unwrap();
+    assert_eq!(mgr.compositor_dimensions(handle).unwrap(), (64, 48));
+
+    mgr.disconnect(handle);
+    srv_jh.abort();
 }

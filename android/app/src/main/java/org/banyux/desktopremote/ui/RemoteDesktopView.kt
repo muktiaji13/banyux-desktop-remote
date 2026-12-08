@@ -223,7 +223,6 @@ class RemoteDesktopView(
         synchronized(bitmapLock) {
             var bmp = tileBitmap
             if (bmp == null || bmp.isRecycled || bmp.width != width || bmp.height != height) {
-                bmp?.recycle()
                 bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 tileBitmap = bmp
             }
@@ -240,7 +239,8 @@ class RemoteDesktopView(
 
     fun releaseBitmaps() {
         synchronized(bitmapLock) {
-            tileBitmap?.recycle()
+            // Drop reference without manual recycle() so ART NativeAllocationRegistry frees pixels
+            // only after any concurrent JNI AndroidBitmap_lockPixels call finishes safely.
             tileBitmap = null
         }
     }

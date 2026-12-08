@@ -695,6 +695,7 @@ fn spawn_desktop_capture_worker(
     tokio::task::spawn_blocking(move || {
         let preempt_notify = lease.preempt_notify();
         let mut first_frame = true;
+        let mut pending_resync_full = false;
         let mut scaled_buf: Vec<u8> = Vec::new();
 
         while !stop_flag.load(Ordering::SeqCst)
@@ -711,9 +712,9 @@ fn spawn_desktop_capture_worker(
             .is_ok()
         {
             let cycle_t0 = Instant::now();
-            match capture.capture_next_dirty_borrowed() {
+            match capture.capture_next_dirty_borrowed_with_full(pending_resync_full) {
                 Ok(Some(captured)) => {
-                    let force_kf = first_frame || captured.is_full_frame;
+                    let force_kf = first_frame || pending_resync_full || captured.is_full_frame;
                     let scale_pct = governor.scale_percent();
                     let (enc_w, enc_h, rgba_ref, rects) = if scale_pct == 100 {
                         (
@@ -754,6 +755,9 @@ fn spawn_desktop_capture_worker(
                                 stream_id,
                                 payload: wire_bytes,
                             });
+                            // If p1_video_slot replaced an unsent delta frame under socket backpressure,
+                            // force a full resync capture on the next cycle so no tile stays stale!
+                            pending_resync_full = !accepted_clean;
                             governor.observe_frame_cycle(cycle_t0, !accepted_clean, force_kf);
                         }
                         Err(_) => break,

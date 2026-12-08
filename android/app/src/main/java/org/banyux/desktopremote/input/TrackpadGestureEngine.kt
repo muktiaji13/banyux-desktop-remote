@@ -75,13 +75,30 @@ object DesktopInputFormatter {
         return sb.toString()
     }
 
-    fun resolveInlineSubmitCommands(rawText: String, appendEnter: Boolean): List<RemoteInputCommand> {
+    fun resolveInlineSubmitCommands(
+        rawText: String,
+        appendEnter: Boolean,
+        armedModifiers: List<Long> = emptyList()
+    ): List<RemoteInputCommand> {
         if (rawText.isEmpty()) {
             return if (appendEnter) {
-                listOf(RemoteInputCommand.KeyTap(XK_RETURN))
+                listOf(RemoteInputCommand.KeyTap(XK_RETURN, armedModifiers))
             } else {
                 emptyList()
             }
+        }
+        if (armedModifiers.isNotEmpty() && rawText.length == 1) {
+            val ch = rawText[0]
+            val ks = if (ch.code in 0x20..0x7E) {
+                ch.lowercaseChar().code.toLong()
+            } else {
+                0x01000000L or ch.code.toLong()
+            }
+            val cmds = mutableListOf<RemoteInputCommand>(RemoteInputCommand.KeyTap(ks, armedModifiers))
+            if (appendEnter) {
+                cmds.add(RemoteInputCommand.KeyTap(XK_RETURN))
+            }
+            return cmds
         }
         val payload = if (appendEnter) "$rawText\n" else rawText
         if (payload.toByteArray(Charsets.UTF_8).size <= MAX_CHUNK_UTF8_BYTES) {

@@ -261,5 +261,15 @@ class TrackpadAndOverlayTest {
             reconstructed.append(tt.text)
         }
         assertEquals("$bigText\n", reconstructed.toString())
+
+        // Armed sticky modifiers (e.g. ALT + empty ↵ -> Alt+Return; CTRL + "l" -> Ctrl+l)
+        assertEquals(
+            listOf(RemoteInputCommand.KeyTap(0xFF0DL, listOf(0xFFE9L))),
+            DesktopInputFormatter.resolveInlineSubmitCommands("", appendEnter = true, armedModifiers = listOf(0xFFE9L))
+        )
+        assertEquals(
+            listOf(RemoteInputCommand.KeyTap('l'.code.toLong(), listOf(0xFFE3L))),
+            DesktopInputFormatter.resolveInlineSubmitCommands("L", appendEnter = false, armedModifiers = listOf(0xFFE3L))
+        )
     }
 }

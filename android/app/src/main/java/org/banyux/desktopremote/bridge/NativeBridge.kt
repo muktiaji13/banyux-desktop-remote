@@ -152,6 +152,16 @@ object NativeBridge {
         return nativeSyncCanvasToBitmap(handle, bitmap)
     }
 
+    fun getCanvasDimensions(handle: Long): Pair<Int, Int> {
+        ensureLoaded()
+        val dims = nativeGetCanvasDimensions(handle)
+        return if (dims != null && dims.size >= 2) {
+            dims[0] to dims[1]
+        } else {
+            0 to 0
+        }
+    }
+
     fun sendInputJson(handle: Long, jsonEvent: String) {
         ensureLoaded()
         nativeSendInputJson(handle, jsonEvent)
@@ -295,6 +305,9 @@ object NativeBridge {
 
     @JvmStatic
     private external fun nativeSyncCanvasToBitmap(handle: Long, bitmap: Bitmap): Int
+
+    @JvmStatic
+    private external fun nativeGetCanvasDimensions(handle: Long): IntArray?
 
     @JvmStatic
     private external fun nativeSendInputJson(handle: Long, jsonEvent: String)

@@ -37,12 +37,15 @@ class DesktopFragment(private val activity: MainActivity) {
     private val streamSerialExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "bdr-desktop-serial")
     }
+    private val inputSerialExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "bdr-input-fifo")
+    }
     private val streamGeneration = AtomicLong(0L)
 
     private val desktopView = RemoteDesktopView(activity) { cmds ->
         val h = RemoteSessionService.activeHandle
         if (h > 0L) {
-            activity.ioExecutor.execute {
+            inputSerialExecutor.execute {
                 for (c in cmds) {
                     runCatching { NativeBridge.sendInputJson(h, c.toProtocolJson()) }
                 }
@@ -492,8 +495,7 @@ class DesktopFragment(private val activity: MainActivity) {
 
     fun releaseAll() {
         hideSoftIme()
-        stopStreamInternal()
-        desktopView.releaseBitmaps()
+        stopStreamInternal(clearBitmapsAfterStop = true)
     }
 
     private fun restartStreamWithNewSettings() {
@@ -573,20 +575,24 @@ class DesktopFragment(private val activity: MainActivity) {
                         if (rc == 1) {
                             desktopView.notifyDirtyBitmapUpdated()
                         } else if (rc == -2) {
-                            // Dynamic host screen resolution change: query fallback packet / resize bitmap cleanly
-                            val fallback = runCatching { NativeBridge.pollDesktopFrame(handle) }.getOrNull()
-                            if (fallback != null && fallback.size >= 8) {
-                                val fw = ((fallback[2].toInt() and 0xFF) shl 8) or (fallback[3].toInt() and 0xFF)
-                                val fh = ((fallback[4].toInt() and 0xFF) shl 8) or (fallback[5].toInt() and 0xFF)
-                                if (fw > 0 && fh > 0) {
-                                    streamW = fw
-                                    streamH = fh
-                                    val resizedBmp = desktopView.obtainOrResizeTileBitmap(fw, fh)
-                                    runCatching { NativeBridge.syncCanvasToBitmap(handle, resizedBmp) }
-                                    activity.uiHandler.post {
+                            // Dynamic host resolution change: compositor already holds new dimensions!
+                            val (fw, fh) = runCatching {
+                                NativeBridge.getCanvasDimensions(handle)
+                            }.getOrDefault(0 to 0)
+                            if (fw > 0 && fh > 0) {
+                                streamW = fw
+                                streamH = fh
+                                val resizedBmp = desktopView.obtainOrResizeTileBitmap(fw, fh)
+                                val syncRc = runCatching {
+                                    NativeBridge.syncCanvasToBitmap(handle, resizedBmp)
+                                }.getOrDefault(0)
+                                activity.uiHandler.post {
+                                    if (streamGeneration.get() == myGen) {
                                         desktopView.configureStreamGeometry(fw, fh, 1)
                                         statusLabel.text = "${fw}x${fh}"
                                     }
+                                }
+                                if (syncRc == 1) {
                                     desktopView.notifyDirtyBitmapUpdated()
                                 }
                             }
@@ -621,7 +627,7 @@ class DesktopFragment(private val activity: MainActivity) {
         }
     }
 
-    private fun stopStreamInternal() {
+    private fun stopStreamInternal(clearBitmapsAfterStop: Boolean = false) {
         streamGeneration.incrementAndGet()
         val h = RemoteSessionService.activeHandle
         streamSerialExecutor.execute {
@@ -630,6 +636,9 @@ class DesktopFragment(private val activity: MainActivity) {
             }
             h264Decoder.release()
             h264Latch.reset()
+            if (clearBitmapsAfterStop) {
+                desktopView.releaseBitmaps()
+            }
         }
     }
 
@@ -640,23 +649,14 @@ class DesktopFragment(private val activity: MainActivity) {
         val raw = inlineKeyboardInput.text?.toString().orEmpty()
         inlineKeyboardInput.setText("")
 
-        // If CTRL or ALT sticky modifier was armed and user typed a single char (e.g. CTRL + "l"), fire modified KeyTap!
-        val armedMods = consumeArmedModifiers()
-        if (armedMods.isNotEmpty() && raw.length == 1) {
-            val ch = raw[0]
-            val ks = if (ch.code in 0x20..0x7E) ch.lowercaseChar().code.toLong() else ch.code.toLong()
-            activity.ioExecutor.execute {
-                sendSingleInput(h, RemoteInputCommand.KeyTap(ks, armedMods))
-                if (appendEnter) {
-                    sendSingleInput(h, RemoteInputCommand.KeyTap(0xFF0DL))
-                }
-            }
-            return
+        val armedMods = if (raw.isEmpty() && !appendEnter) {
+            emptyList()
+        } else {
+            consumeArmedModifiers()
         }
-
-        val cmds = DesktopInputFormatter.resolveInlineSubmitCommands(raw, appendEnter)
+        val cmds = DesktopInputFormatter.resolveInlineSubmitCommands(raw, appendEnter, armedMods)
         if (cmds.isEmpty()) return
-        activity.ioExecutor.execute {
+        inputSerialExecutor.execute {
             for (cmd in cmds) {
                 sendSingleInput(h, cmd)
             }
@@ -668,7 +668,7 @@ class DesktopFragment(private val activity: MainActivity) {
         val h = RemoteSessionService.activeHandle
         if (h <= 0L) return
         val combinedMods = (consumeArmedModifiers() + explicitMods).distinct()
-        activity.ioExecutor.execute {
+        inputSerialExecutor.execute {
             sendSingleInput(h, RemoteInputCommand.KeyTap(keysym, combinedMods))
         }
     }

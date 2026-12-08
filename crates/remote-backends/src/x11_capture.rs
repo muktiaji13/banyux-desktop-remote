@@ -74,13 +74,20 @@ impl X11CaptureBackend {
     pub fn capture_next_dirty_borrowed(
         &mut self,
     ) -> Result<Option<CapturedFrameRef<'_>>, RemoteError> {
+        self.capture_next_dirty_borrowed_with_full(false)
+    }
+
+    pub fn capture_next_dirty_borrowed_with_full(
+        &mut self,
+        force_full: bool,
+    ) -> Result<Option<CapturedFrameRef<'_>>, RemoteError> {
         let mut raw_rects = [0u16; MAX_DAMAGE_RECTS * 4];
         let mut count: c_int = 0;
         let mut is_full: c_int = 0;
         let rc = unsafe {
             bdr_x11_cap_poll_rects(
                 self.handle,
-                0,
+                c_int::from(force_full),
                 self.scratch_rgba.as_mut_ptr(),
                 self.scratch_rgba.len(),
                 raw_rects.as_mut_ptr(),
@@ -154,10 +161,11 @@ impl DesktopCaptureBackend for X11CaptureBackend {
         Self::capture_next_dirty(self)
     }
 
-    fn capture_next_dirty_borrowed(
+    fn capture_next_dirty_borrowed_with_full(
         &mut self,
+        force_full: bool,
     ) -> Result<Option<CapturedFrameRef<'_>>, RemoteError> {
-        Self::capture_next_dirty_borrowed(self)
+        Self::capture_next_dirty_borrowed_with_full(self, force_full)
     }
 }
 

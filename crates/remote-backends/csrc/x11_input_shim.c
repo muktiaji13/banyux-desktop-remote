@@ -205,6 +205,10 @@ int bdr_x11_in_key_tap(
 
     for (int i = 0; i < active_mod_len; ++i) {
         if (!XTestFakeKeyEvent(ctx->dpy, active_mods[i], True, CurrentTime)) {
+            for (int j = i - 1; j >= 0; --j) {
+                XTestFakeKeyEvent(ctx->dpy, active_mods[j], False, CurrentTime);
+            }
+            XSync(ctx->dpy, False);
             return -3;
         }
     }

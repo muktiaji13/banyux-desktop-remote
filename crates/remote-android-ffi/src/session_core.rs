@@ -628,9 +628,9 @@ impl AndroidSessionManager {
                         if let Ok(mut g) = sync_rd.0.lock() {
                             if is_keyframe {
                                 g.queue.clear();
-                            } else if pkt_codec == CODEC_OPENH264 && g.queue.len() >= 8 {
-                                g.queue.pop_front();
-                            } else if g.queue.len() >= VIDEO_QUEUE_CAP {
+                            } else if (pkt_codec == CODEC_OPENH264 && g.queue.len() >= 8)
+                                || g.queue.len() >= VIDEO_QUEUE_CAP
+                            {
                                 g.queue.pop_front();
                             }
                             g.queue.push_back(pkt);
@@ -842,6 +842,15 @@ impl AndroidSessionManager {
             dirty: dirty_union,
             is_keyframe: any_kf,
         }))
+    }
+
+    pub fn compositor_dimensions(&self, handle: u64) -> Result<(u32, u32), RemoteError> {
+        let entry = self.get_entry(handle)?;
+        let comp = entry
+            .compositor
+            .lock()
+            .map_err(|_| RemoteError::Io("DirtyTiles compositor lock poisoned".to_string()))?;
+        Ok(comp.dimensions())
     }
 
     pub fn sync_current_canvas<B>(&self, handle: u64, blit_cb: B) -> Result<bool, RemoteError>

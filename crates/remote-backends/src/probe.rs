@@ -150,7 +150,7 @@ pub fn fast_cached_session_lock_state() -> LockState {
                 .is_ok()
         {
             let epoch_ref = *epoch;
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("bdr-lock-probe".to_string())
                 .spawn(move || {
                     let fresh = query_loginctl_lock_state();
@@ -160,7 +160,11 @@ pub fn fast_cached_session_lock_state() -> LockState {
                         Ordering::Release,
                     );
                     REFRESHING.store(false, Ordering::Release);
-                });
+                })
+                .is_err()
+            {
+                REFRESHING.store(false, Ordering::Release);
+            }
         }
         return current;
     }

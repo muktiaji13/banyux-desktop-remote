@@ -621,13 +621,11 @@ unsafe fn blit_dirty_rgba_into_jbitmap(
     if AndroidBitmap_getInfo(env, jbitmap, &mut info) != 0 {
         return Err(RemoteError::Io("AndroidBitmap_getInfo failed".to_string()));
     }
-    if info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 {
-        return Err(RemoteError::Config(format!(
-            "Expected RGBA_8888 Bitmap (format 1), got {}",
-            info.format
-        )));
-    }
-    if info.width != fw || info.height != fh || info.stride < fw.saturating_mul(4) {
+    if info.format != ANDROID_BITMAP_FORMAT_RGBA_8888
+        || info.width != fw
+        || info.height != fh
+        || info.stride < fw.saturating_mul(4)
+    {
         return Err(RemoteError::Config(BITMAP_MISMATCH_SENTINEL.to_string()));
     }
     let src_stride = (fw as usize).saturating_mul(4);
@@ -704,6 +702,18 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
             Err(RemoteError::Config(ref msg)) if msg == BITMAP_MISMATCH_SENTINEL => Ok(-2),
             Err(e) => Err(e),
         }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativeGetCanvasDimensions(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) -> jintArray {
+    guard_jni(env, ptr::null_mut(), || {
+        let (w, h) = AndroidSessionManager::global().compositor_dimensions(handle as u64)?;
+        jni_new_ints(env, &[w as i32, h as i32])
     })
 }
 

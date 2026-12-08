@@ -38,6 +38,12 @@ pub trait DesktopCaptureBackend: Send {
     fn capture_next_dirty(&mut self) -> Result<Option<CapturedFrame>, RemoteError>;
     fn capture_next_dirty_borrowed(
         &mut self,
+    ) -> Result<Option<CapturedFrameRef<'_>>, RemoteError> {
+        self.capture_next_dirty_borrowed_with_full(false)
+    }
+    fn capture_next_dirty_borrowed_with_full(
+        &mut self,
+        force_full: bool,
     ) -> Result<Option<CapturedFrameRef<'_>>, RemoteError>;
 }
 

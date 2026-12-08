@@ -296,6 +296,43 @@ int bdr_x11_cap_poll_rects(
                     clusters[0].x2 = union_x2;
                     clusters[0].y2 = union_y2;
                     cluster_len = 1;
+                } else if (cluster_len > 1) {
+                    /* Transitive merge pass ensures zero pairwise overlaps among returned clusters */
+                    int merged_any = 1;
+                    while (merged_any && cluster_len > 1) {
+                        merged_any = 0;
+                        for (int a = 0; a < cluster_len && !merged_any; ++a) {
+                            for (int b = a + 1; b < cluster_len; ++b) {
+                                if (clusters[a].x1 <= clusters[b].x2 + merge_pad &&
+                                    clusters[a].x2 + merge_pad >= clusters[b].x1 &&
+                                    clusters[a].y1 <= clusters[b].y2 + merge_pad &&
+                                    clusters[a].y2 + merge_pad >= clusters[b].y1) {
+                                    if (clusters[b].x1 < clusters[a].x1) clusters[a].x1 = clusters[b].x1;
+                                    if (clusters[b].y1 < clusters[a].y1) clusters[a].y1 = clusters[b].y1;
+                                    if (clusters[b].x2 > clusters[a].x2) clusters[a].x2 = clusters[b].x2;
+                                    if (clusters[b].y2 > clusters[a].y2) clusters[a].y2 = clusters[b].y2;
+                                    clusters[b] = clusters[cluster_len - 1];
+                                    cluster_len--;
+                                    merged_any = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    uint64_t total_area = 0;
+                    for (int c = 0; c < cluster_len; ++c) {
+                        total_area += (uint64_t)(clusters[c].x2 - clusters[c].x1) *
+                                      (uint64_t)(clusters[c].y2 - clusters[c].y1);
+                    }
+                    uint64_t screen_area = (uint64_t)ctx->width * (uint64_t)ctx->height;
+                    if (total_area > screen_area && union_x2 > union_x1 && union_y2 > union_y1) {
+                        clusters[0].x1 = union_x1;
+                        clusters[0].y1 = union_y1;
+                        clusters[0].x2 = union_x2;
+                        clusters[0].y2 = union_y2;
+                        cluster_len = 1;
+                    }
                 }
             } else if (boxes) {
                 XFree(boxes);
