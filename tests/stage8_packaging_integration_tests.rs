@@ -154,7 +154,10 @@ fn install_and_uninstall_scripts_stage_all_assets_without_auto_enabling_services
 #[test]
 fn release_binaries_and_deb_package_exist_with_zero_home_path_leakage() {
     let root = repo_root();
-    let deb_path = root.join("target/release-assets/v0.1.0/banyux-desktop-remote_0.1.0_amd64.deb");
+    let ver = env!("CARGO_PKG_VERSION");
+    let deb_path = root.join(format!(
+        "target/release-assets/v{ver}/banyux-desktop-remote_{ver}_amd64.deb"
+    ));
     assert!(
         deb_path.exists(),
         ".deb package must be generated at {}",

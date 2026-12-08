@@ -239,13 +239,9 @@ impl X11InputInjector {
                         if chars.peek() == Some(&'\n') {
                             let _ = chars.next();
                         }
-                        let rc = unsafe {
-                            bdr_x11_in_key_tap(self.handle, 0xFF0D, ptr::null(), 0)
-                        };
+                        let rc = unsafe { bdr_x11_in_key_tap(self.handle, 0xFF0D, ptr::null(), 0) };
                         if rc == -3 || rc == -1 {
-                            return Err(RemoteError::Io(
-                                "XTest Return key tap failed".to_string(),
-                            ));
+                            return Err(RemoteError::Io("XTest Return key tap failed".to_string()));
                         }
                         continue;
                     }

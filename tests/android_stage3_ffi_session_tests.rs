@@ -182,14 +182,10 @@ fn test_connect_endpoints_falls_back_on_colliding_ip_spki_mismatch() {
     let audit_b = SecurityAuditLog::open(tmp.path().join("b.log")).unwrap();
 
     let (rogue_addr, real_addr, g1, g2) = rt.block_on(async {
-        let s1 = HostServer::bind_with_store(
-            ([127, 0, 0, 1], 0).into(),
-            rogue_id,
-            store_rogue,
-            audit_a,
-        )
-        .await
-        .unwrap();
+        let s1 =
+            HostServer::bind_with_store(([127, 0, 0, 1], 0).into(), rogue_id, store_rogue, audit_a)
+                .await
+                .unwrap();
         let a1 = s1.local_addr();
         let s2 = HostServer::bind_with_store(
             ([127, 0, 0, 1], 0).into(),
@@ -292,7 +288,9 @@ fn test_ffi_upload_from_unseekable_pipe_fd_succeeds() {
     let read_fd = fds[0];
     let write_fd = fds[1];
 
-    let payload: Vec<u8> = (0..(150 * 1024)).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+    let payload: Vec<u8> = (0..(150 * 1024))
+        .map(|i| ((i * 7 + 3) & 0xFF) as u8)
+        .collect();
     let payload_writer = payload.clone();
     let writer_thread = std::thread::spawn(move || {
         let mut wf = unsafe { std::fs::File::from_raw_fd(write_fd) };

@@ -191,7 +191,10 @@ fn type_text_and_key_tap_wire_validation_and_x11_atomic_injection() {
             received, "Kursor!_123\r",
             "Expected exact single 'Kursor!_123\\r' without autorepeat, got {received:?}"
         );
-        assert!(saw_alt_tab, "Expected atomic Alt+Tab KeyPress with Mod1Mask");
+        assert!(
+            saw_alt_tab,
+            "Expected atomic Alt+Tab KeyPress with Mod1Mask"
+        );
     }
 
     // Verify zero modifier keys remain depressed after atomic injection
@@ -371,8 +374,8 @@ fn coalesced_dirty_tiles_drains_all_queued_deltas_and_tracks_union_bounds() {
         DirtyBounds {
             x: 4,
             y: 6,
-            width: 96,  // 4..100
-            height: 102 // 6..108
+            width: 96,   // 4..100
+            height: 102  // 6..108
         }
     );
     assert_eq!(comp.rgba_bytes()[(10 * 128 + 10) * 4], 200);
@@ -493,8 +496,10 @@ fn bridged_xdamage_clusters_never_overlap_and_force_full_resyncs_cleanly() {
             let ay2 = u32::from(a.y) + u32::from(a.height);
             let bx2 = u32::from(b.x) + u32::from(b.width);
             let by2 = u32::from(b.y) + u32::from(b.height);
-            let overlaps =
-                u32::from(a.x) < bx2 && ax2 > u32::from(b.x) && u32::from(a.y) < by2 && ay2 > u32::from(b.y);
+            let overlaps = u32::from(a.x) < bx2
+                && ax2 > u32::from(b.x)
+                && u32::from(a.y) < by2
+                && ay2 > u32::from(b.y);
             assert!(
                 !overlaps,
                 "Returned XDamage clusters must never overlap: {a:?} vs {b:?}"

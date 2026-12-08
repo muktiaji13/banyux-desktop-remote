@@ -268,9 +268,9 @@ fn decompress_zstd_exact(compressed: &[u8], expected_len: usize) -> Result<Vec<u
         filled += n;
     }
     let mut extra = [0u8; 1];
-    let extra_n = decoder.read(&mut extra).map_err(|e| {
-        RemoteError::ProtocolViolation(format!("Zstd trailing check failed: {e}"))
-    })?;
+    let extra_n = decoder
+        .read(&mut extra)
+        .map_err(|e| RemoteError::ProtocolViolation(format!("Zstd trailing check failed: {e}")))?;
     if extra_n != 0 {
         return Err(RemoteError::ProtocolViolation(
             "Zstd tile expanded beyond declared rectangle bytes".to_string(),

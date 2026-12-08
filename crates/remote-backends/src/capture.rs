@@ -36,9 +36,7 @@ pub struct CapturedFrameRef<'a> {
 pub trait DesktopCaptureBackend: Send {
     fn dimensions(&self) -> (u32, u32);
     fn capture_next_dirty(&mut self) -> Result<Option<CapturedFrame>, RemoteError>;
-    fn capture_next_dirty_borrowed(
-        &mut self,
-    ) -> Result<Option<CapturedFrameRef<'_>>, RemoteError> {
+    fn capture_next_dirty_borrowed(&mut self) -> Result<Option<CapturedFrameRef<'_>>, RemoteError> {
         self.capture_next_dirty_borrowed_with_full(false)
     }
     fn capture_next_dirty_borrowed_with_full(

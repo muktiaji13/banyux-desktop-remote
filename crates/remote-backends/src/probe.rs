@@ -155,10 +155,8 @@ pub fn fast_cached_session_lock_state() -> LockState {
                 .spawn(move || {
                     let fresh = query_loginctl_lock_state();
                     STATE.store(encode_lock_state(fresh), Ordering::Release);
-                    LAST_REFRESH_MS.store(
-                        epoch_ref.elapsed().as_millis() as u64,
-                        Ordering::Release,
-                    );
+                    LAST_REFRESH_MS
+                        .store(epoch_ref.elapsed().as_millis() as u64, Ordering::Release);
                     REFRESHING.store(false, Ordering::Release);
                 })
                 .is_err()

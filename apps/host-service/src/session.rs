@@ -6,9 +6,7 @@ use remote_backends::capture::{
     open_capture_backend_for_caps, AdaptiveStreamGovernor, DamageRect, DesktopCaptureBackend,
 };
 use remote_backends::codec::{create_encoder, CodecKind, FrameEncoder};
-use remote_backends::probe::{
-    fast_cached_session_lock_state, probe_desktop_session, LockState,
-};
+use remote_backends::probe::{fast_cached_session_lock_state, probe_desktop_session, LockState};
 use remote_backends::pty::PtySession;
 use remote_backends::x11_input::{evaluate_input_lock_gate, X11InputInjector};
 use remote_core::config::HostConfig;
@@ -705,11 +703,8 @@ fn spawn_desktop_capture_worker(
             && control
                 .permissions()
                 .contains(PermissionsMask::DESKTOP_VIEW)
-            && evaluate_input_lock_gate(
-                fast_cached_session_lock_state(),
-                allow_desktop_when_locked,
-            )
-            .is_ok()
+            && evaluate_input_lock_gate(fast_cached_session_lock_state(), allow_desktop_when_locked)
+                .is_ok()
         {
             let cycle_t0 = Instant::now();
             match capture.capture_next_dirty_borrowed_with_full(pending_resync_full) {
@@ -726,12 +721,8 @@ fn spawn_desktop_capture_worker(
                     } else {
                         let (dst_w, dst_h) =
                             scaled_dimensions(captured.width, captured.height, scale_pct);
-                        let scaled_rects = scale_damage_rects(
-                            &captured.damage_rects,
-                            dst_w,
-                            dst_h,
-                            scale_pct,
-                        );
+                        let scaled_rects =
+                            scale_damage_rects(&captured.damage_rects, dst_w, dst_h, scale_pct);
                         scale_rgba_dirty_into(
                             captured.rgba,
                             captured.width,
@@ -769,9 +760,7 @@ fn spawn_desktop_capture_worker(
                 Err(_) => break,
             }
 
-            let wait_dur = governor
-                .frame_interval()
-                .saturating_sub(cycle_t0.elapsed());
+            let wait_dur = governor.frame_interval().saturating_sub(cycle_t0.elapsed());
             if !wait_dur.is_zero() {
                 let should_stop = rt_handle.block_on(async {
                     tokio::select! {

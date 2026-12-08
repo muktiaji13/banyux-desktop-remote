@@ -189,7 +189,9 @@ unsafe fn jni_get_bytes(env: *mut JNIEnv, arr: jbyteArray) -> Result<Vec<u8>, Re
 
     let len = len_fn(env, arr);
     if len < 0 {
-        return Err(RemoteError::ProtocolViolation("Negative byte[] length".to_string()));
+        return Err(RemoteError::ProtocolViolation(
+            "Negative byte[] length".to_string(),
+        ));
     }
     let mut out = vec![0u8; len as usize];
     if len > 0 {
@@ -213,7 +215,9 @@ unsafe fn jni_new_bytes(env: *mut JNIEnv, data: &[u8]) -> Result<jbyteArray, Rem
     let arr = new_fn(env, len);
     if arr.is_null() {
         let _ = jni_exception_check_and_clear(env);
-        return Err(RemoteError::Io("NewByteArray allocation failed".to_string()));
+        return Err(RemoteError::Io(
+            "NewByteArray allocation failed".to_string(),
+        ));
     }
     if len > 0 {
         set_fn(env, arr, 0, len, data.as_ptr() as *const jbyte);
@@ -334,17 +338,18 @@ unsafe fn jni_emit_progress(env: *mut JNIEnv, listener: jobject, done: u64, tota
     }
     let mid = get_mid(env, cls, c"onProgress".as_ptr(), c"(JJ)V".as_ptr());
     if !mid.is_null() && !jni_exception_check_and_clear(env) {
-        let args = [
-            jvalue { j: done as jlong },
-            jvalue { j: total as jlong },
-        ];
+        let args = [jvalue { j: done as jlong }, jvalue { j: total as jlong }];
         call_void(env, listener, mid, args.as_ptr());
         let _ = jni_exception_check_and_clear(env);
     }
     jni_delete_local_ref(env, cls);
 }
 
-unsafe fn guard_jni<T>(env: *mut JNIEnv, fallback: T, body: impl FnOnce() -> Result<T, RemoteError>) -> T {
+unsafe fn guard_jni<T>(
+    env: *mut JNIEnv,
+    fallback: T,
+    body: impl FnOnce() -> Result<T, RemoteError>,
+) -> T {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(val)) => val,
         Ok(Err(err)) => {
@@ -436,8 +441,8 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
         let der = jni_get_bytes(env, pkcs8_der)?;
         let spki = jni_get_string(env, expected_host_spki)?;
         let timeout = u64::try_from(per_attempt_timeout_ms).unwrap_or(1200);
-        let handle = AndroidSessionManager::global()
-            .connect_endpoints(&endpoints, &der, &spki, timeout)?;
+        let handle =
+            AndroidSessionManager::global().connect_endpoints(&endpoints, &der, &spki, timeout)?;
         Ok(handle as jlong)
     })
 }
@@ -609,7 +614,9 @@ unsafe fn blit_dirty_rgba_into_jbitmap(
     dirty: DirtyBounds,
 ) -> Result<(), RemoteError> {
     if jbitmap.is_null() {
-        return Err(RemoteError::Config("Target Android Bitmap is null".to_string()));
+        return Err(RemoteError::Config(
+            "Target Android Bitmap is null".to_string(),
+        ));
     }
     let mut info = AndroidBitmapInfo {
         width: 0,
@@ -637,7 +644,9 @@ unsafe fn blit_dirty_rgba_into_jbitmap(
 
     let mut pixels_void: *mut c_void = ptr::null_mut();
     if AndroidBitmap_lockPixels(env, jbitmap, &mut pixels_void) != 0 || pixels_void.is_null() {
-        return Err(RemoteError::Io("AndroidBitmap_lockPixels failed".to_string()));
+        return Err(RemoteError::Io(
+            "AndroidBitmap_lockPixels failed".to_string(),
+        ));
     }
 
     let x1 = dirty.x.min(fw) as usize;
@@ -692,9 +701,7 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
             handle as u64,
             wait_ms.max(0) as u64,
             |jpeg, tw, th| jni_decode_jpeg_via_bridge(env, cls, jpeg, tw, th),
-            |rgba, fw, fh, dirty| {
-                blit_dirty_rgba_into_jbitmap(env, jbitmap, rgba, fw, fh, dirty)
-            },
+            |rgba, fw, fh, dirty| blit_dirty_rgba_into_jbitmap(env, jbitmap, rgba, fw, fh, dirty),
         );
         match res {
             Ok(Some(_)) => Ok(1),
@@ -840,9 +847,9 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
     // Wrap detached_fd immediately in OwnedFd so ANY early JNI string error closes it without leaking!
     let mut fd_guard = (detached_fd >= 0).then(|| OwnedFd::from_raw_fd(detached_fd));
     guard_jni(env, ptr::null_mut(), || {
-        let owned = fd_guard
-            .take()
-            .ok_or_else(|| RemoteError::Io("Invalid negative upload file descriptor".to_string()))?;
+        let owned = fd_guard.take().ok_or_else(|| {
+            RemoteError::Io("Invalid negative upload file descriptor".to_string())
+        })?;
         let fname = jni_get_string(env, filename)?;
         let scratch = PathBuf::from(jni_get_string(env, scratch_dir)?);
         let policy = match overwrite_policy_code {
@@ -859,7 +866,12 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
             policy,
             &scratch,
             Some(&move |done, total| {
-                jni_emit_progress(env_addr as *mut JNIEnv, listener_addr as jobject, done, total);
+                jni_emit_progress(
+                    env_addr as *mut JNIEnv,
+                    listener_addr as jobject,
+                    done,
+                    total,
+                );
             }),
         )?;
         jni_new_string(env, &saved)
@@ -888,7 +900,12 @@ pub unsafe extern "C" fn Java_org_banyux_desktopremote_bridge_NativeBridge_nativ
             &rel,
             owned.into_raw_fd(),
             Some(&move |done, total| {
-                jni_emit_progress(env_addr as *mut JNIEnv, listener_addr as jobject, done, total);
+                jni_emit_progress(
+                    env_addr as *mut JNIEnv,
+                    listener_addr as jobject,
+                    done,
+                    total,
+                );
             }),
         )?;
         Ok(written as jlong)

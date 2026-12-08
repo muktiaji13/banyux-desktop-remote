@@ -168,9 +168,7 @@ impl AndroidSessionManager {
     }
 
     fn runtime(&self) -> Result<&Runtime, RemoteError> {
-        self.rt
-            .as_ref()
-            .map_err(|msg| RemoteError::Io(msg.clone()))
+        self.rt.as_ref().map_err(|msg| RemoteError::Io(msg.clone()))
     }
 
     fn get_entry(&self, handle: u64) -> Result<Arc<AndroidSessionEntry>, RemoteError> {
@@ -315,7 +313,8 @@ impl AndroidSessionManager {
 
     pub fn open_shell(&self, handle: u64, cols: u16, rows: u16) -> Result<(), RemoteError> {
         let entry = self.get_entry(handle)?;
-        let perms = PermissionsMask::from_bits_truncate(entry.permissions_bits.load(Ordering::SeqCst));
+        let perms =
+            PermissionsMask::from_bits_truncate(entry.permissions_bits.load(Ordering::SeqCst));
         if !perms.contains(PermissionsMask::SHELL) {
             return Err(RemoteError::PermissionDenied(
                 "Remote Shell permission is not granted on host".to_string(),
@@ -963,7 +962,9 @@ impl AndroidSessionManager {
                     }
                     RemoteError::Io("Timed out waiting for clipboard ACK".to_string())
                 })?
-                .map_err(|_| RemoteError::Io("Connection closed waiting for clipboard ACK".to_string()))?;
+                .map_err(|_| {
+                    RemoteError::Io("Connection closed waiting for clipboard ACK".to_string())
+                })?;
             if reply.msg_type == clipboard_msg::ACK {
                 Ok(())
             } else {
@@ -988,7 +989,9 @@ impl AndroidSessionManager {
         progress: Option<&(dyn Fn(u64, u64) + Send + Sync)>,
     ) -> Result<String, RemoteError> {
         if owned_fd < 0 {
-            return Err(RemoteError::Io("Invalid negative upload file descriptor".to_string()));
+            return Err(RemoteError::Io(
+                "Invalid negative upload file descriptor".to_string(),
+            ));
         }
         let mut src_file = unsafe { File::from_raw_fd(owned_fd) };
         let _ = validate_single_filename(filename)?;
@@ -1026,8 +1029,12 @@ impl AndroidSessionManager {
 
             let resp = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                 .await
-                .map_err(|_| RemoteError::Io("Timed out waiting for upload offer reply".to_string()))?
-                .ok_or_else(|| RemoteError::Io("Connection closed during upload offer".to_string()))?;
+                .map_err(|_| {
+                    RemoteError::Io("Timed out waiting for upload offer reply".to_string())
+                })?
+                .ok_or_else(|| {
+                    RemoteError::Io("Connection closed during upload offer".to_string())
+                })?;
             if resp.msg_type == xfer_msg::ERROR {
                 return Err(parse_xfer_error(&resp.payload));
             }
@@ -1091,7 +1098,9 @@ impl AndroidSessionManager {
             let done_frame = tokio::time::timeout(Duration::from_secs(30), rx.recv())
                 .await
                 .map_err(|_| RemoteError::Io("Timed out finalizing upload".to_string()))?
-                .ok_or_else(|| RemoteError::Io("Connection closed finalizing upload".to_string()))?;
+                .ok_or_else(|| {
+                    RemoteError::Io("Connection closed finalizing upload".to_string())
+                })?;
             if done_frame.msg_type == xfer_msg::ERROR {
                 return Err(parse_xfer_error(&done_frame.payload));
             }
@@ -1153,7 +1162,9 @@ impl AndroidSessionManager {
 
             let meta_frame = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                 .await
-                .map_err(|_| RemoteError::Io("Timed out waiting for download metadata".to_string()))?
+                .map_err(|_| {
+                    RemoteError::Io("Timed out waiting for download metadata".to_string())
+                })?
                 .ok_or_else(|| RemoteError::Io("Connection closed during download".to_string()))?;
             if meta_frame.msg_type == xfer_msg::ERROR {
                 return Err(parse_xfer_error(&meta_frame.payload));
@@ -1269,16 +1280,13 @@ impl AndroidSessionManager {
             }
         }
         let writer = entry.writer.clone();
-        let wt = entry
-            .writer_task
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
+        let wt = entry.writer_task.lock().ok().and_then(|mut g| g.take());
         entry.reader_task.abort();
         if let Ok(rt) = self.runtime() {
             rt.spawn(async move {
                 if let Ok(bye) = RawFrame::control_json(&ControlMessage::Goodbye) {
-                    let _ = tokio::time::timeout(Duration::from_millis(50), writer.send_p0(bye)).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(50), writer.send_p0(bye)).await;
                 }
                 drop(writer);
                 if let Some(jh) = wt {
@@ -1297,7 +1305,8 @@ fn prepare_seekable_hashed_upload(
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let is_regular = unsafe { libc::fstat(src_file.as_raw_fd(), &mut st) } == 0
         && (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
-    let can_seek = is_regular && unsafe { libc::lseek(src_file.as_raw_fd(), 0, libc::SEEK_SET) } == 0;
+    let can_seek =
+        is_regular && unsafe { libc::lseek(src_file.as_raw_fd(), 0, libc::SEEK_SET) } == 0;
 
     if can_seek {
         let duped = unsafe { libc::dup(src_file.as_raw_fd()) };
@@ -1389,9 +1398,9 @@ async fn resolve_first_addr(endpoint: &str) -> Result<SocketAddr, RemoteError> {
     let mut addrs = lookup_host(endpoint)
         .await
         .map_err(|e| RemoteError::Config(format!("Cannot resolve endpoint '{endpoint}': {e}")))?;
-    addrs
-        .next()
-        .ok_or_else(|| RemoteError::Config(format!("Endpoint '{endpoint}' resolved to 0 addresses")))
+    addrs.next().ok_or_else(|| {
+        RemoteError::Config(format!("Endpoint '{endpoint}' resolved to 0 addresses"))
+    })
 }
 
 async fn pair_begin_async(
@@ -1508,11 +1517,8 @@ async fn connect_single_endpoint_async(
     expected_host_spki_hex: &str,
 ) -> Result<AndroidSessionEntry, RemoteError> {
     let addr = resolve_first_addr(endpoint).await?;
-    let client_cfg = build_pinned_client_config(
-        client_identity,
-        Some(expected_host_spki_hex),
-        ALPN_SESSION,
-    )?;
+    let client_cfg =
+        build_pinned_client_config(client_identity, Some(expected_host_spki_hex), ALPN_SESSION)?;
     let connector = TlsConnector::from(client_cfg);
     let tcp = TcpStream::connect(addr).await?;
     let _ = tcp.set_nodelay(true);
