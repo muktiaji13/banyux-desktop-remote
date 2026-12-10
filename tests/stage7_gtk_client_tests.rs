@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Mukutist
 
+use banyux_desktop_client::client_conn::RemoteClientSession;
 use banyux_desktop_client::ui::{load_banyux_remote_css, DeviceRowModel, RemoteAppWindow};
+use banyux_remote_host::ipc::HostIpcServer;
+use banyux_remote_host::server::HostServer;
 use gtk4::glib;
+use gtk4::prelude::*;
 use remote_backends::codec::DecodedRgbaFrame;
 use remote_backends::x11_capture::X11CaptureBackend;
+use remote_core::audit::SecurityAuditLog;
+use remote_core::config::ConfigStore;
+use remote_core::identity::IdentityStore;
 use remote_core::permissions::PermissionsMask;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -150,9 +157,154 @@ fn main() {
     app_win.set_light_theme(false);
     assert!(!app_win.is_light_theme());
 
+    // 5. End-to-End Incoming Phone Pairing Approval via Local Host IPC Modal Dialog!
+    app_win.switch_tab("devices");
+    pump_gtk_events(40);
+    verify_incoming_phone_pairing_approval_via_gtk_ui(&app_win);
+
     app_win.close();
     pump_gtk_events(40);
     println!(
-        "stage7_gtk_client_tests: all GTK4 Stitch UI, VTE4, DesktopView & alignment checks passed"
+        "stage7_gtk_client_tests: all GTK4 Stitch UI, VTE4, DesktopView, alignment & IPC pairing approval checks passed"
     );
+}
+
+fn collect_descendants(root: &gtk4::Widget, out: &mut Vec<gtk4::Widget>) {
+    out.push(root.clone());
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        collect_descendants(&c, out);
+        child = c.next_sibling();
+    }
+}
+
+fn find_button_with_label(root: &gtk4::Window, want: &str) -> Option<gtk4::Button> {
+    let mut all = Vec::new();
+    collect_descendants(root.upcast_ref::<gtk4::Widget>(), &mut all);
+    for w in all {
+        if let Ok(b) = w.downcast::<gtk4::Button>() {
+            if b.label().as_deref() == Some(want) {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+fn find_ticket_code_in_window(root: &gtk4::Window) -> Option<String> {
+    let mut all = Vec::new();
+    collect_descendants(root.upcast_ref::<gtk4::Widget>(), &mut all);
+    for w in all {
+        if w.has_css_class("bdr-code-pill") {
+            if let Ok(lbl) = w.downcast::<gtk4::Label>() {
+                let txt = lbl.text().trim().to_string();
+                if txt.len() == 9 && txt.as_bytes()[4] == b'-' && !txt.contains('·') {
+                    return Some(txt);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn verify_incoming_phone_pairing_approval_via_gtk_ui(app_win: &RemoteAppWindow) {
+    let tmp = tempfile::tempdir().expect("tempdir for IPC pairing test");
+    let prev_xdg_rt = std::env::var_os("XDG_RUNTIME_DIR");
+    std::env::set_var("XDG_RUNTIME_DIR", tmp.path());
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let store = ConfigStore::open(tmp.path().join("cfg")).expect("store");
+    let audit = SecurityAuditLog::open(tmp.path().join("logs/security.log")).expect("audit");
+    let host_id = IdentityStore::load_or_create_file_only(&tmp.path().join("hid")).expect("hid");
+    let friend_phone_id =
+        IdentityStore::load_or_create_file_only(&tmp.path().join("phone_id")).expect("phone_id");
+
+    let sock_path = tmp.path().join("banyux-remote/host.sock");
+    let (addr, srv_task, ipc_task) = rt.block_on(async {
+        let server = HostServer::bind_with_store(([127, 0, 0, 1], 0).into(), host_id, store, audit)
+            .await
+            .expect("bind host server without CLI approver");
+        let addr = server.local_addr();
+        let ctrl = server.controller();
+        let ipc = HostIpcServer::bind(&sock_path, ctrl).expect("bind host.sock");
+        let ipc_t = tokio::spawn(async move { ipc.serve().await });
+        let srv_t = tokio::spawn(async move { server.serve().await });
+        (addr, srv_t, ipc_t)
+    });
+
+    // Click "New Code" in `banyux-remote-gtk`!
+    let new_code_btn =
+        find_button_with_label(app_win.gtk_window(), "New Code").expect("find 'New Code' button");
+    new_code_btn.emit_clicked();
+
+    let mut issued_code = None;
+    for _ in 0..20 {
+        pump_gtk_events(40);
+        if let Some(c) = find_ticket_code_in_window(app_win.gtk_window()) {
+            issued_code = Some(c);
+            break;
+        }
+    }
+    let code = issued_code.expect("Clicking 'New Code' must display 9-char XXXX-XXXX code");
+
+    // Friend's Android phone submits the pairing code over TLS 1.3 ALPN_PAIR
+    let pair_join = rt.spawn(async move {
+        RemoteClientSession::pair_with_code(addr, &friend_phone_id, "Friend-Xiaomi-Phone", &code)
+            .await
+    });
+
+    // `banyux-remote-gtk` must detect `ListPendingPairings` and pop up the Approval Dialog!
+    let mut approve_btn_opt = None;
+    for _ in 0..35 {
+        pump_gtk_events(50);
+        for top in gtk4::Window::list_toplevels() {
+            if let Ok(win) = top.downcast::<gtk4::Window>() {
+                if win.is_visible() {
+                    if let Some(btn) = find_button_with_label(&win, "Approve & Trust") {
+                        approve_btn_opt = Some(btn);
+                        break;
+                    }
+                }
+            }
+        }
+        if approve_btn_opt.is_some() {
+            break;
+        }
+    }
+
+    let approve_btn = approve_btn_opt.expect(
+        "banyux-remote-gtk never opened an 'Approve & Trust' dialog for the incoming phone pairing request!",
+    );
+    approve_btn.emit_clicked();
+    pump_gtk_events(120);
+
+    let outcome = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(3), pair_join).await })
+        .expect("pair_join completed within 3s")
+        .expect("join ok")
+        .expect("Friend phone pairing must succeed once host owner clicks 'Approve & Trust'");
+
+    let expected_default_perms = PermissionsMask::SHELL
+        | PermissionsMask::DESKTOP_VIEW
+        | PermissionsMask::DESKTOP_INPUT
+        | PermissionsMask::FILE_READ
+        | PermissionsMask::FILE_WRITE
+        | PermissionsMask::CLIPBOARD;
+    assert_eq!(
+        outcome.granted_permissions, expected_default_perms,
+        "Approved phone must receive full standard remote permissions (0x3F)"
+    );
+
+    srv_task.abort();
+    ipc_task.abort();
+    if let Some(prev) = prev_xdg_rt {
+        std::env::set_var("XDG_RUNTIME_DIR", prev);
+    } else {
+        std::env::remove_var("XDG_RUNTIME_DIR");
+    }
 }

@@ -214,6 +214,7 @@ async fn main() {
                 }
             };
             let ctrl = srv.controller();
+            ctrl.enable_desktop_dialog_fallback(true);
             if args.iter().any(|a| a == "--pair-shell") {
                 let ticket = ctrl.issue_pairing_code(Duration::from_secs(180));
                 println!("One-time Pairing Code (180s): {}", ticket.code);

@@ -146,31 +146,67 @@ impl IdentityStore {
     }
 
     /// Stores/loads the PKCS#8 Ed25519 private key via Freedesktop Secret Service (`libsecret` / `secret-tool`)
-    /// when a session keyring is active, falling back safely to a role-scoped `O_NOFOLLOW` `0600` key file.
+    /// when a session keyring is active, while ALWAYS keeping the role-scoped `O_NOFOLLOW` `0600` key file on disk
+    /// synchronized so early-boot `systemd --user` services (started before keyring unlock) never split-brain.
     pub fn load_or_create_prefer_keyring(
         dir: &Path,
         role: &str,
     ) -> Result<DeviceIdentity, RemoteError> {
+        std::fs::create_dir_all(dir)?;
         let role_fname = role_identity_filename(role);
+        let disk_existing = read_regular_file_nofollow(dir, &role_fname, 16_384)?;
+        if let Some((_, mode)) = &disk_existing {
+            if mode & 0o077 != 0 {
+                return Err(RemoteError::SafetyViolation(format!(
+                    "Refusing '{}' with insecure permissions {:04o}; expected 0600",
+                    dir.join(&role_fname).display(),
+                    mode & 0o777
+                )));
+            }
+        }
+
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
             if let Some(hex_key) = try_keyring_lookup(role) {
                 if let Ok(der) = decode_hex_bytes(&hex_key) {
                     if let Ok(id) = DeviceIdentity::from_pkcs8_der(&der) {
+                        let needs_disk_sync = match &disk_existing {
+                            Some((disk_bytes, _)) => disk_bytes.as_slice() != id.pkcs8_der(),
+                            None => true,
+                        };
+                        if needs_disk_sync {
+                            write_regular_file_atomic(
+                                dir,
+                                &role_fname,
+                                id.pkcs8_der(),
+                                0o600,
+                                0o700,
+                            )?;
+                        }
                         return Ok(id);
                     }
                 }
             }
-            if read_regular_file_nofollow(dir, &role_fname, 16_384)?.is_none() {
-                let generated = DeviceIdentity::generate()?;
-                let hex_key = encode_hex_bytes(generated.pkcs8_der());
-                if try_keyring_store(role, &hex_key) {
-                    return Ok(generated);
-                }
-                write_regular_file_atomic(dir, &role_fname, generated.pkcs8_der(), 0o600, 0o700)?;
-                return Ok(generated);
+
+            if let Some((disk_bytes, _)) = disk_existing {
+                let id = DeviceIdentity::from_pkcs8_der(&disk_bytes)?;
+                let hex_key = encode_hex_bytes(id.pkcs8_der());
+                let _ = try_keyring_store(role, &hex_key);
+                return Ok(id);
             }
+
+            let generated = DeviceIdentity::generate()?;
+            write_regular_file_atomic(dir, &role_fname, generated.pkcs8_der(), 0o600, 0o700)?;
+            let hex_key = encode_hex_bytes(generated.pkcs8_der());
+            let _ = try_keyring_store(role, &hex_key);
+            return Ok(generated);
         }
-        Self::load_or_create_named_file(dir, &role_fname)
+
+        if let Some((disk_bytes, _)) = disk_existing {
+            return DeviceIdentity::from_pkcs8_der(&disk_bytes);
+        }
+        let generated = DeviceIdentity::generate()?;
+        write_regular_file_atomic(dir, &role_fname, generated.pkcs8_der(), 0o600, 0o700)?;
+        Ok(generated)
     }
 }
 

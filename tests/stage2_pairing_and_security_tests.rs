@@ -260,3 +260,77 @@ async fn live_revocation_aborts_active_shell_under_250ms_and_blocks_reconnect() 
     ipc_task.abort();
     srv_task.abort();
 }
+
+#[test]
+fn prefer_keyring_always_syncs_0600_disk_key_preventing_early_boot_split_brain() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let role = format!("test_splitbrain_{}", std::process::id());
+
+    // Ensure clean slate in keyring for this ephemeral test role
+    let _ = std::process::Command::new("secret-tool")
+        .args([
+            "clear",
+            "application",
+            "org.banyux.DesktopRemote",
+            "role",
+            &role,
+        ])
+        .status();
+
+    // 1. Create identity in interactive session (where DBUS + secret-tool are available)
+    let id_session =
+        IdentityStore::load_or_create_prefer_keyring(tmp.path(), &role).expect("session identity");
+
+    let disk_key_path = tmp.path().join(format!("{role}_identity.key"));
+    assert!(
+        disk_key_path.exists(),
+        "load_or_create_prefer_keyring MUST also persist 0600 disk key so early-boot systemd (before keyring unlock) never generates a second identity"
+    );
+    let mode = fs::metadata(&disk_key_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // 2. Simulate early-boot `systemd --user` loading when keyring is locked/unavailable
+    let id_early_boot = IdentityStore::load_or_create_file_only_for_role(tmp.path(), &role)
+        .expect("early-boot file-only load");
+    assert_eq!(
+        id_session.spki_sha256_hex(),
+        id_early_boot.spki_sha256_hex(),
+        "Early-boot disk identity must match interactive keyring identity (zero fingerprint mismatch)"
+    );
+
+    // 3. Simulate pre-existing split-brain (stale boot key on disk != paired keyring key):
+    //    `load_or_create_prefer_keyring` must heal the stale disk file to match keyring!
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+        let stale_other = remote_core::identity::DeviceIdentity::generate().unwrap();
+        remote_core::fs_safe::write_regular_file_atomic(
+            tmp.path(),
+            &format!("{role}_identity.key"),
+            stale_other.pkcs8_der(),
+            0o600,
+            0o700,
+        )
+        .unwrap();
+
+        let healed =
+            IdentityStore::load_or_create_prefer_keyring(tmp.path(), &role).expect("healed load");
+        assert_eq!(healed.spki_sha256_hex(), id_session.spki_sha256_hex());
+
+        let after_heal_boot = IdentityStore::load_or_create_file_only_for_role(tmp.path(), &role)
+            .expect("boot load after heal");
+        assert_eq!(
+            after_heal_boot.spki_sha256_hex(),
+            id_session.spki_sha256_hex(),
+            "Stale disk key must be overwritten with canonical keyring identity"
+        );
+    }
+
+    let _ = std::process::Command::new("secret-tool")
+        .args([
+            "clear",
+            "application",
+            "org.banyux.DesktopRemote",
+            "role",
+            &role,
+        ])
+        .status();
+}

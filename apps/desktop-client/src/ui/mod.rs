@@ -11,6 +11,7 @@ pub use devices_view::DeviceRowModel;
 
 use crate::client_conn::{PairOutcome, RemoteClientSession};
 use banyux_remote_host::ipc::{send_ipc_command, IpcCommand, IpcResponse};
+use banyux_remote_host::server::PendingPairApproval;
 use desktop_view::DesktopView;
 use devices_view::DevicesView;
 use gtk4::gdk;
@@ -24,15 +25,15 @@ use remote_core::permissions::PermissionsMask;
 use remote_core::protocol::InputEvent;
 use settings_view::SettingsView;
 use shell_view::ShellView;
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use transfer_view::TransferView;
 
@@ -97,6 +98,9 @@ pub struct RemoteAppWindow {
     settings_view: SettingsView,
     idle_timer_count: Arc<AtomicUsize>,
     spki_by_endpoint: Rc<RefCell<HashMap<String, String>>>,
+    shown_pending_dialogs: Rc<RefCell<HashSet<String>>>,
+    ticket_watcher_running: Rc<Cell<bool>>,
+    ticket_watcher_until: Rc<Cell<Option<Instant>>>,
 }
 
 impl RemoteAppWindow {
@@ -211,6 +215,9 @@ impl RemoteAppWindow {
             settings_view,
             idle_timer_count: Arc::new(AtomicUsize::new(0)),
             spki_by_endpoint,
+            shown_pending_dialogs: Rc::new(RefCell::new(HashSet::new())),
+            ticket_watcher_running: Rc::new(Cell::new(false)),
+            ticket_watcher_until: Rc::new(Cell::new(None)),
         };
 
         this.load_persisted_devices();
@@ -223,22 +230,40 @@ impl RemoteAppWindow {
         let Ok(cfg_dir) = ConfigStore::default_user_dir() else {
             return;
         };
-        let Ok(known) = KnownHostsStore::open(cfg_dir) else {
-            return;
-        };
         let mut rows = Vec::new();
-        for rec in known.list_known_hosts() {
-            let ep = rec.last_endpoint.clone();
-            self.spki_by_endpoint
-                .borrow_mut()
-                .insert(ep.clone(), rec.spki_sha256.clone());
-            rows.push(DeviceRowModel {
-                device_id: rec.host_device_id,
-                name: rec.host_name,
-                endpoint: ep,
-                permissions: PermissionsMask::from_bits_truncate(rec.granted_permissions_bits),
-                online: true,
-            });
+        if let Ok(known) = KnownHostsStore::open(cfg_dir.clone()) {
+            for rec in known.list_known_hosts() {
+                let ep = rec.last_endpoint.clone();
+                self.spki_by_endpoint
+                    .borrow_mut()
+                    .insert(ep.clone(), rec.spki_sha256.clone());
+                rows.push(DeviceRowModel {
+                    device_id: rec.host_device_id,
+                    name: rec.host_name,
+                    endpoint: ep,
+                    permissions: PermissionsMask::from_bits_truncate(rec.granted_permissions_bits),
+                    online: true,
+                });
+            }
+        }
+        if let Ok(host_store) = ConfigStore::open(cfg_dir) {
+            for (rec, mask) in host_store.list_devices() {
+                if rec.revoked || rows.iter().any(|r| r.device_id == rec.device_id) {
+                    continue;
+                }
+                let last_ip = rec
+                    .last_addresses
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("paired-client");
+                rows.push(DeviceRowModel {
+                    device_id: rec.device_id,
+                    name: rec.name,
+                    endpoint: format!("{last_ip} · Paired Client"),
+                    permissions: mask,
+                    online: true,
+                });
+            }
         }
         self.devices_view.set_rows(&rows);
     }
@@ -290,10 +315,9 @@ impl RemoteAppWindow {
     }
 
     fn wire_async_actions(&self) {
-        // 1. Local Host Pairing Ticket via Unix IPC socket (0600 SO_PEERCRED)
+        // 1. Local Host Pairing Ticket via Unix IPC socket (0600 SO_PEERCRED) + Live Approval Watcher
         {
-            let ticket_lbl = self.devices_view.ticket_label.clone();
-            let fb_lbl = self.devices_view.feedback_label.clone();
+            let win_ticket = self.clone();
             self.devices_view.gen_ticket_btn.connect_clicked(move |_| {
                 let Some(rt_bg) = lazy_async_runtime() else {
                     return;
@@ -317,17 +341,21 @@ impl RemoteAppWindow {
                     .await;
                     let _ = tx.send(res);
                 });
-                let tl = ticket_lbl.clone();
-                let fl = fb_lbl.clone();
+                let wt = win_ticket.clone();
                 glib::MainContext::default().spawn_local(async move {
                     if let Some(res) = rx.recv().await {
                         match res {
                             Ok(code) => {
-                                tl.set_text(&code);
-                                fl.set_text("Issued single-use 180s pairing code");
+                                wt.devices_view.ticket_label.set_text(&code);
+                                wt.devices_view.feedback_label.set_text(
+                                    "Code active (180s) · Enter on phone to approve popup",
+                                );
+                                wt.start_pairing_ticket_watcher(Duration::from_secs(180));
                             }
                             Err(err) => {
-                                fl.set_text(&format!("Host daemon inactive ({err})"));
+                                wt.devices_view
+                                    .feedback_label
+                                    .set_text(&format!("Host daemon inactive ({err})"));
                             }
                         }
                     }
@@ -1031,5 +1059,269 @@ impl RemoteAppWindow {
 
     pub fn is_light_theme(&self) -> bool {
         self.window.has_css_class("light-theme")
+    }
+
+    fn start_pairing_ticket_watcher(&self, ttl: Duration) {
+        self.ticket_watcher_until.set(Some(Instant::now() + ttl));
+        if self.ticket_watcher_running.get() {
+            return;
+        }
+        self.ticket_watcher_running.set(true);
+        let win_watch = self.clone();
+
+        glib::timeout_add_local(Duration::from_millis(220), move || {
+            let active_deadline = win_watch.ticket_watcher_until.get();
+            let expired = !active_deadline.is_some_and(|dl| Instant::now() < dl);
+            if expired || !win_watch.window.is_visible() {
+                win_watch.ticket_watcher_running.set(false);
+                win_watch.ticket_watcher_until.set(None);
+                return glib::ControlFlow::Break;
+            }
+
+            if let Some(rt) = lazy_async_runtime() {
+                let (tx, mut rx) = mpsc::unbounded_channel::<Vec<PendingPairApproval>>();
+                let sock = default_ipc_socket_path();
+                rt.spawn(async move {
+                    if let Ok(IpcResponse::PendingPairings { pending }) =
+                        send_ipc_command(&sock, &IpcCommand::ListPendingPairings).await
+                    {
+                        let _ = tx.send(pending);
+                    }
+                });
+                let ww = win_watch.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    if let Some(list) = rx.recv().await {
+                        for req in list {
+                            let is_new = ww
+                                .shown_pending_dialogs
+                                .borrow_mut()
+                                .insert(req.client_device_id.clone());
+                            if is_new {
+                                ww.present_incoming_pairing_dialog(req);
+                            }
+                        }
+                    }
+                });
+            }
+
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn present_incoming_pairing_dialog(&self, pending: PendingPairApproval) {
+        let dlg = gtk4::Window::builder()
+            .transient_for(&self.window)
+            .modal(true)
+            .title("Incoming Pairing Request")
+            .default_width(450)
+            .build();
+        dlg.add_css_class("bdr-root");
+
+        let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        outer.add_css_class("bdr-card");
+        outer.set_margin_top(16);
+        outer.set_margin_bottom(16);
+        outer.set_margin_start(16);
+        outer.set_margin_end(16);
+
+        let hdr = gtk4::Label::new(Some("Approve Incoming Device Pairing"));
+        hdr.add_css_class("bdr-section-title");
+        hdr.set_xalign(0.0);
+
+        let info = gtk4::Label::new(Some(&format!(
+            "Device: {} ({})\nID: {} · Peer: {}",
+            pending.client_name, pending.client_os, pending.client_device_id, pending.peer_addr
+        )));
+        info.add_css_class("bdr-row-title");
+        info.set_xalign(0.0);
+        info.set_wrap(true);
+
+        let sas_lbl = gtk4::Label::new(Some(&format!(
+            "SAS Verification Code: {}",
+            pending.sas_6char
+        )));
+        sas_lbl.add_css_class("bdr-code-pill");
+        sas_lbl.set_xalign(0.5);
+
+        let perm_hdr = gtk4::Label::new(Some("Permissions to grant:"));
+        perm_hdr.add_css_class("bdr-muted");
+        perm_hdr.set_xalign(0.0);
+
+        let cb_shell = gtk4::CheckButton::with_label("Remote Shell Terminal (PTY)");
+        cb_shell.set_active(true);
+        let cb_view = gtk4::CheckButton::with_label("Desktop Screen Stream");
+        cb_view.set_active(true);
+        let cb_input = gtk4::CheckButton::with_label("Remote Mouse & Keyboard Input");
+        cb_input.set_active(true);
+        let cb_fread = gtk4::CheckButton::with_label("File Transfer Download (Read)");
+        cb_fread.set_active(true);
+        let cb_fwrite = gtk4::CheckButton::with_label("File Transfer Upload (Write)");
+        cb_fwrite.set_active(true);
+        let cb_clip = gtk4::CheckButton::with_label("Clipboard Sync");
+        cb_clip.set_active(true);
+
+        let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        btn_row.set_halign(gtk4::Align::End);
+
+        let decline_btn = gtk4::Button::with_label("Decline");
+        decline_btn.add_css_class("bdr-btn-danger");
+
+        let approve_btn = gtk4::Button::with_label("Approve & Trust");
+        approve_btn.add_css_class("bdr-btn-primary");
+        dlg.set_default_widget(Some(&approve_btn));
+
+        let decided = Rc::new(Cell::new(false));
+
+        {
+            let dev_id = pending.client_device_id.clone();
+            let dev_name = pending.client_name.clone();
+            let win_d = self.clone();
+            let dlg_d = dlg.clone();
+            let dec_flag = Rc::clone(&decided);
+            decline_btn.connect_clicked(move |_| {
+                dec_flag.set(true);
+                let sock = default_ipc_socket_path();
+                if let Some(rt) = lazy_async_runtime() {
+                    let id_c = dev_id.clone();
+                    rt.spawn(async move {
+                        let _ = send_ipc_command(
+                            &sock,
+                            &IpcCommand::DecidePairing {
+                                client_device_id: id_c,
+                                approve: false,
+                                permissions_bits: 0,
+                            },
+                        )
+                        .await;
+                    });
+                }
+                win_d.shown_pending_dialogs.borrow_mut().remove(&dev_id);
+                win_d.ticket_watcher_until.set(None);
+                win_d.devices_view.ticket_label.set_text("---- · ----");
+                win_d
+                    .devices_view
+                    .feedback_label
+                    .set_text(&format!("Declined pairing from '{dev_name}'"));
+                dlg_d.close();
+            });
+        }
+
+        {
+            let dev_id = pending.client_device_id.clone();
+            let dev_name = pending.client_name.clone();
+            let sas = pending.sas_6char.clone();
+            let win_a = self.clone();
+            let dlg_a = dlg.clone();
+            let dec_flag = Rc::clone(&decided);
+            let c1 = cb_shell.clone();
+            let c2 = cb_view.clone();
+            let c3 = cb_input.clone();
+            let c4 = cb_fread.clone();
+            let c5 = cb_fwrite.clone();
+            let c6 = cb_clip.clone();
+            approve_btn.connect_clicked(move |_| {
+                dec_flag.set(true);
+                let mut mask = PermissionsMask::empty();
+                if c1.is_active() {
+                    mask |= PermissionsMask::SHELL;
+                }
+                if c2.is_active() {
+                    mask |= PermissionsMask::DESKTOP_VIEW;
+                }
+                if c3.is_active() {
+                    mask |= PermissionsMask::DESKTOP_INPUT;
+                }
+                if c4.is_active() {
+                    mask |= PermissionsMask::FILE_READ;
+                }
+                if c5.is_active() {
+                    mask |= PermissionsMask::FILE_WRITE;
+                }
+                if c6.is_active() {
+                    mask |= PermissionsMask::CLIPBOARD;
+                }
+                if mask.is_empty() {
+                    mask = PermissionsMask::SHELL;
+                }
+
+                let bits = mask.bits();
+                let sock = default_ipc_socket_path();
+                let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+                if let Some(rt) = lazy_async_runtime() {
+                    let id_c = dev_id.clone();
+                    rt.spawn(async move {
+                        let _ = send_ipc_command(
+                            &sock,
+                            &IpcCommand::DecidePairing {
+                                client_device_id: id_c,
+                                approve: true,
+                                permissions_bits: bits,
+                            },
+                        )
+                        .await;
+                        let _ = tx.send(());
+                    });
+                }
+
+                win_a.shown_pending_dialogs.borrow_mut().remove(&dev_id);
+                win_a.ticket_watcher_until.set(None);
+                win_a.devices_view.ticket_label.set_text("---- · ----");
+                win_a
+                    .devices_view
+                    .feedback_label
+                    .set_text(&format!("Approved '{dev_name}' (SAS {sas})"));
+                let wa_refresh = win_a.clone();
+                glib::MainContext::default().spawn_local(async move {
+                    let _ = rx.recv().await;
+                    wa_refresh.load_persisted_devices();
+                });
+                dlg_a.close();
+            });
+        }
+
+        {
+            let dev_id = pending.client_device_id;
+            let win_cl = self.clone();
+            let dec_flag = decided;
+            dlg.connect_close_request(move |_| {
+                if !dec_flag.get() {
+                    let sock = default_ipc_socket_path();
+                    if let Some(rt) = lazy_async_runtime() {
+                        let id_c = dev_id.clone();
+                        rt.spawn(async move {
+                            let _ = send_ipc_command(
+                                &sock,
+                                &IpcCommand::DecidePairing {
+                                    client_device_id: id_c,
+                                    approve: false,
+                                    permissions_bits: 0,
+                                },
+                            )
+                            .await;
+                        });
+                    }
+                    win_cl.shown_pending_dialogs.borrow_mut().remove(&dev_id);
+                }
+                glib::Propagation::Proceed
+            });
+        }
+
+        btn_row.append(&decline_btn);
+        btn_row.append(&approve_btn);
+
+        outer.append(&hdr);
+        outer.append(&info);
+        outer.append(&sas_lbl);
+        outer.append(&perm_hdr);
+        outer.append(&cb_shell);
+        outer.append(&cb_view);
+        outer.append(&cb_input);
+        outer.append(&cb_fread);
+        outer.append(&cb_fwrite);
+        outer.append(&cb_clip);
+        outer.append(&btn_row);
+
+        dlg.set_child(Some(&outer));
+        dlg.present();
     }
 }

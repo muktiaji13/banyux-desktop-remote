@@ -151,6 +151,8 @@ struct SharedHostState {
     pairing_mgr: Mutex<PairingManager>,
     approver: Mutex<Option<PairingApproverFn>>,
     pending_ipc_pairings: Mutex<HashMap<String, PendingIpcPairWaiter>>,
+    desktop_dialog_fallback: AtomicBool,
+    last_ipc_poll_ms: AtomicU64,
     live_sessions: Mutex<Vec<SessionControlHandle>>,
     desktop_leases: DesktopLeaseManager,
 }
@@ -179,7 +181,16 @@ impl HostController {
         }
     }
 
+    pub fn enable_desktop_dialog_fallback(&self, enabled: bool) {
+        self.shared
+            .desktop_dialog_fallback
+            .store(enabled, Ordering::Relaxed);
+    }
+
     pub fn list_pending_pairings(&self) -> Vec<PendingPairApproval> {
+        self.shared
+            .last_ipc_poll_ms
+            .store(now_epoch_ms(), Ordering::Relaxed);
         let Ok(g) = self.shared.pending_ipc_pairings.lock() else {
             return Vec::new();
         };
@@ -336,6 +347,8 @@ impl HostServer {
             pairing_mgr: Mutex::new(PairingManager::new()),
             approver: Mutex::new(None),
             pending_ipc_pairings: Mutex::new(HashMap::new()),
+            desktop_dialog_fallback: AtomicBool::new(false),
+            last_ipc_poll_ms: AtomicU64::new(0),
             live_sessions: Mutex::new(Vec::new()),
             desktop_leases: DesktopLeaseManager::new(),
         });
@@ -376,6 +389,8 @@ impl HostServer {
             pairing_mgr: Mutex::new(PairingManager::new()),
             approver: Mutex::new(None),
             pending_ipc_pairings: Mutex::new(HashMap::new()),
+            desktop_dialog_fallback: AtomicBool::new(false),
+            last_ipc_poll_ms: AtomicU64::new(0),
             live_sessions: Mutex::new(Vec::new()),
             desktop_leases: DesktopLeaseManager::new(),
         });
@@ -664,7 +679,7 @@ async fn handle_pairing_connection(
             .ok()
             .flatten()
     } else {
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         if let Ok(mut map) = shared.pending_ipc_pairings.lock() {
             map.insert(
                 client_device_id.clone(),
@@ -674,11 +689,46 @@ async fn handle_pairing_connection(
                 },
             );
         }
-        let res = tokio::time::timeout(Duration::from_secs(25), rx).await;
+
+        let decision = match tokio::time::timeout(Duration::from_millis(1200), &mut rx).await {
+            Ok(Ok(dec)) => dec,
+            Ok(Err(_)) => None,
+            Err(_) => {
+                let gui_actively_polling = now_epoch_ms()
+                    .saturating_sub(shared.last_ipc_poll_ms.load(Ordering::Relaxed))
+                    <= 1600;
+                let use_fallback = shared.desktop_dialog_fallback.load(Ordering::Relaxed)
+                    && !gui_actively_polling
+                    && (std::env::var_os("DISPLAY").is_some()
+                        || std::env::var_os("WAYLAND_DISPLAY").is_some());
+
+                if use_fallback {
+                    let pending_fb = pending.clone();
+                    let mut fb_handle = tokio::task::spawn_blocking(move || {
+                        prompt_native_desktop_pairing_dialog(&pending_fb)
+                    });
+                    tokio::select! {
+                        ipc_res = tokio::time::timeout(Duration::from_secs(23), &mut rx) => {
+                            ipc_res.ok().and_then(Result::ok).flatten()
+                        }
+                        fb_res = &mut fb_handle => {
+                            fb_res.ok().flatten()
+                        }
+                    }
+                } else {
+                    tokio::time::timeout(Duration::from_secs(23), &mut rx)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .flatten()
+                }
+            }
+        };
+
         if let Ok(mut map) = shared.pending_ipc_pairings.lock() {
             map.remove(&client_device_id);
         }
-        res.ok().and_then(Result::ok).flatten()
+        decision
     };
 
     let Some(granted_mask) = granted_opt else {
@@ -764,4 +814,66 @@ async fn send_pair_response<W: tokio::io::AsyncWrite + Unpin>(
         },
     )
     .await
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn default_approved_remote_permissions() -> PermissionsMask {
+    PermissionsMask::SHELL
+        | PermissionsMask::DESKTOP_VIEW
+        | PermissionsMask::DESKTOP_INPUT
+        | PermissionsMask::FILE_READ
+        | PermissionsMask::FILE_WRITE
+        | PermissionsMask::CLIPBOARD
+}
+
+fn prompt_native_desktop_pairing_dialog(pending: &PendingPairApproval) -> Option<PermissionsMask> {
+    let prompt_text = format!(
+        "Allow '{}' ({}) from {} to pair with BANYUX Desktop Remote?\n\nVerify 6-character SAS matches device: {}",
+        pending.client_name, pending.client_os, pending.peer_addr, pending.sas_6char
+    );
+
+    if let Ok(st) = std::process::Command::new("zenity")
+        .args([
+            "--question",
+            "--title=BANYUX Desktop Remote - Pairing Request",
+            "--ok-label=Approve & Trust",
+            "--cancel-label=Decline",
+            "--timeout=22",
+            "--no-markup",
+        ])
+        .arg(format!("--text={prompt_text}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        return st.success().then(default_approved_remote_permissions);
+    }
+
+    if let Ok(st) = std::process::Command::new("kdialog")
+        .args([
+            "--title",
+            "BANYUX Desktop Remote - Pairing Request",
+            "--yes-label",
+            "Approve & Trust",
+            "--no-label",
+            "Decline",
+            "--yesno",
+        ])
+        .arg(&prompt_text)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        return st.success().then(default_approved_remote_permissions);
+    }
+
+    None
 }
