@@ -43,6 +43,12 @@ install -Dm644 \
 install -Dm644 \
   "${REPO_ROOT}/apps/desktop-client/resources/org.banyux.DesktopRemote.desktop" \
   "${PREFIX}/share/applications/org.banyux.DesktopRemote.desktop"
+if [[ "${PREFIX}" != "/usr" && "${PREFIX}" != */usr ]]; then
+  sed -i "s|^Exec=banyux-remote-gtk|Exec=${PREFIX}/bin/banyux-remote-gtk|g" \
+    "${PREFIX}/share/applications/org.banyux.DesktopRemote.desktop"
+  sed -i "s|^TryExec=banyux-remote-gtk|TryExec=${PREFIX}/bin/banyux-remote-gtk|g" \
+    "${PREFIX}/share/applications/org.banyux.DesktopRemote.desktop"
+fi
 
 ICON_SRC="${REPO_ROOT}/apps/desktop-client/resources/icons/hicolor"
 install -Dm644 \

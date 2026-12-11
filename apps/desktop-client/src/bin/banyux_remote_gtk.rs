@@ -15,6 +15,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
+
     let raw_args: Vec<String> = std::env::args().collect();
     let demo_qa = raw_args.iter().any(|a| a == "--qa-showcase");
 
@@ -60,6 +64,9 @@ fn main() -> ExitCode {
             glib::timeout_add_local_once(Duration::from_millis(1600), move || {
                 win_quit.close();
             });
+        }
+        if !demo_qa {
+            win.gtk_window().maximize();
         }
         win.present();
     });
