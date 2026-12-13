@@ -1106,6 +1106,8 @@ async fn handle_file_transfer_frame(
     Ok(())
 }
 
+const MAX_CONCURRENT_PTYS: usize = 8;
+
 async fn handle_pty_frame(
     frame: RawFrame,
     writer: &PriorityWriterHandle,
@@ -1114,6 +1116,18 @@ async fn handle_pty_frame(
     let sid = frame.stream_id;
     match frame.msg_type {
         pty_msg::OPEN => {
+            ptys.retain(|_, entry| !entry.reader_task.is_finished());
+            if ptys.len() >= MAX_CONCURRENT_PTYS && !ptys.contains_key(&sid) {
+                let _ = writer
+                    .send_p0(RawFrame {
+                        channel: Channel::ShellPty,
+                        msg_type: pty_msg::EXIT,
+                        stream_id: sid,
+                        payload: (-1i32).to_be_bytes().to_vec(),
+                    })
+                    .await;
+                return Ok(());
+            }
             let req: PtyOpenRequest = serde_json::from_slice(&frame.payload)?;
             let (pty, reader) = PtySession::spawn_user_shell(req.cols, req.rows, &req.term)?;
             let pid = pty.pid();

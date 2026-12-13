@@ -124,7 +124,7 @@ impl TransferSandbox {
             .unwrap_or_else(|_| std::env::temp_dir());
         let recv = receive_override.unwrap_or_else(|| home.join("Downloads/BanyuxRemote"));
         let shares = if share_overrides.is_empty() {
-            vec![home]
+            vec![recv.clone()]
         } else {
             share_overrides
         };

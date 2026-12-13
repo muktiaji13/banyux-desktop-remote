@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 static UMASK_BIND_LOCK: Mutex<()> = Mutex::new(());
@@ -150,10 +150,35 @@ impl HostIpcServer {
             }
             let ctrl = self.controller.clone();
             tokio::spawn(async move {
+                const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
                 let (rd, mut wr) = stream.into_split();
-                let mut lines = BufReader::new(rd).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let resp = match serde_json::from_str::<IpcCommand>(&line) {
+                let mut reader = BufReader::new(rd);
+                loop {
+                    let mut raw_buf = Vec::new();
+                    let n = match (&mut reader)
+                        .take(MAX_IPC_LINE_BYTES + 1)
+                        .read_until(b'\n', &mut raw_buf)
+                        .await
+                    {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    if raw_buf.len() as u64 > MAX_IPC_LINE_BYTES {
+                        let resp = IpcResponse::Error {
+                            message: "IPC request exceeds 64 KiB cap".to_string(),
+                        };
+                        if let Ok(mut out) = serde_json::to_string(&resp) {
+                            out.push('\n');
+                            let _ = wr.write_all(out.as_bytes()).await;
+                            let _ = wr.flush().await;
+                        }
+                        break;
+                    }
+                    let line = String::from_utf8_lossy(&raw_buf);
+                    let resp = match serde_json::from_str::<IpcCommand>(line.trim()) {
                         Ok(cmd) => dispatch_ipc(&ctrl, cmd),
                         Err(e) => IpcResponse::Error {
                             message: format!("Malformed IPC JSON: {e}"),

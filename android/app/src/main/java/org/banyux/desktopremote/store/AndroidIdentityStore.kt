@@ -107,15 +107,20 @@ class AndroidIdentityStore(private val context: Context) {
     @Synchronized
     fun loadOrCreateIdentity(): LocalIdentity {
         if (identityFile.exists()) {
-            val decrypted = runCatching { decryptFile(identityFile) }.getOrNull()
-            if (decrypted != null) {
-                val obj = JSONObject(decrypted.decodeToString())
-                return LocalIdentity(
-                    deviceId = obj.getString("device_id"),
-                    spkiSha256 = obj.getString("spki_sha256"),
-                    pkcs8Hex = obj.getString("pkcs8_hex")
+            val decrypted = try {
+                decryptFile(identityFile)
+            } catch (err: Exception) {
+                throw IllegalStateException(
+                    "Stored device identity exists but could not be unlocked via Android Keystore; unlock the device or restore a .bdrkey backup instead of regenerating a mismatched key.",
+                    err
                 )
             }
+            val obj = JSONObject(decrypted.decodeToString())
+            return LocalIdentity(
+                deviceId = obj.getString("device_id"),
+                spkiSha256 = obj.getString("spki_sha256"),
+                pkcs8Hex = obj.getString("pkcs8_hex")
+            )
         }
         val generatedJson = NativeBridge.generateIdentityJson()
         encryptFileAtomic(identityFile, generatedJson.encodeToByteArray())

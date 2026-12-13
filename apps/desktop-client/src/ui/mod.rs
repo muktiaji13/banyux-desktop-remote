@@ -64,6 +64,7 @@ fn default_ipc_socket_path() -> PathBuf {
 
 pub fn load_banyux_remote_css() {
     let provider = gtk4::CssProvider::new();
+    #[allow(deprecated)]
     provider.load_from_data(STYLE_CSS);
     if let Some(display) = gdk::Display::default() {
         gtk4::style_context_add_provider_for_display(

@@ -10,6 +10,14 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 fn main() -> ExitCode {
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("banyux-remote-gtk {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
     if let Err(err) = ensure_current_process_not_root() {
         eprintln!("banyux-remote-gtk security error: {err}");
         return ExitCode::from(2);

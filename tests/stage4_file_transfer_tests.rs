@@ -200,3 +200,22 @@ async fn chunked_upload_and_download_verify_sha256_and_enforce_overwrite_and_per
     sess.close().await;
     srv_task.abort();
 }
+
+#[test]
+fn default_for_user_scopes_read_roots_to_receive_dir() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let recv = tmp.path().join("Downloads/BanyuxRemote");
+    let outside = tmp.path().join("private.txt");
+    fs::create_dir_all(&recv).unwrap();
+    fs::write(&outside, b"top_secret").unwrap();
+    fs::write(recv.join("shared.txt"), b"ok").unwrap();
+
+    let sb = TransferSandbox::default_for_user(Some(recv), Vec::new()).expect("default sandbox");
+    assert!(sb
+        .open_verified_download_source(Path::new("shared.txt"))
+        .is_ok());
+    assert!(
+        sb.open_verified_download_source(&outside).is_err(),
+        "default_for_user must not allow reading files outside receive_dir"
+    );
+}
