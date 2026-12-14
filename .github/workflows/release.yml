@@ -36,8 +36,8 @@ jobs:
 
       - name: Install Ubuntu 24.04 Linux build, GTK4, VTE4, X11, Codec & Xvfb dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get update || sudo apt-get update --allow-releaseinfo-change || true
+          sudo apt-get install -y --no-install-recommends --fix-missing \
             build-essential \
             pkg-config \
             libgtk-4-dev \

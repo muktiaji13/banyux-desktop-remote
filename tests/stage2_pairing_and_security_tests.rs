@@ -300,7 +300,19 @@ fn prefer_keyring_always_syncs_0600_disk_key_preventing_early_boot_split_brain()
 
     // 3. Simulate pre-existing split-brain (stale boot key on disk != paired keyring key):
     //    `load_or_create_prefer_keyring` must heal the stale disk file to match keyring!
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+    let keyring_has_session_key = std::process::Command::new("secret-tool")
+        .args([
+            "lookup",
+            "application",
+            "org.banyux.DesktopRemote",
+            "role",
+            &role,
+        ])
+        .output()
+        .map(|out| out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+        .unwrap_or(false);
+
+    if keyring_has_session_key {
         let stale_other = remote_core::identity::DeviceIdentity::generate().unwrap();
         remote_core::fs_safe::write_regular_file_atomic(
             tmp.path(),
