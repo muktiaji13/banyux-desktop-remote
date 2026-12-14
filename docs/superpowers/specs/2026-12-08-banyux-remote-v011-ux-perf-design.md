@@ -1,4 +1,4 @@
-# BANYUX Desktop Remote v0.1.1 — Atomic Typing, Low-Latency Video & Dual-Bar Desktop UI Design
+# BANYUX Desktop Remote v0.1.1: Atomic Typing, Low-Latency Video & Dual-Bar Desktop UI Design
 
 - **Date:** 2026-12-08
 - **Status:** Approved
@@ -8,10 +8,10 @@
 
 Live real-device testing between an Arch Linux `1920x1080` Celeron N4020 laptop and an Infinix X6833B over Tailscale showed ideal CPU/RAM efficiency (`~5%` CPU, `~50 MB` RAM) and sub-5ms cursor responsiveness, while surfacing three concrete issues:
 
-1. **Keyboard Autorepeat Glitch (`"kursor"` -> `"kurrrrrrrrrrsor"`)**: Sending `Key(down=true)` and `Key(down=false)` in separate network frames — combined with synchronous `probe_desktop_session()` subprocess calls in the host input loop — allows `>200 ms` gaps between press and release over Tailscale, triggering X11 XKB autorepeat.
+1. **Keyboard Autorepeat Glitch (`"kursor"` -> `"kurrrrrrrrrrsor"`)**: Sending `Key(down=true)` and `Key(down=false)` in separate network frames, combined with synchronous `probe_desktop_session()` subprocess calls in the host input loop, allows `>200 ms` gaps between press and release over Tailscale, triggering X11 XKB autorepeat.
 2. **Video Stream Latency at `1920x1080` (`8.29 MB` RGBA/frame)**:
    - **Android**: `VIDEO_QUEUE_CAP = 64` + `STREAM_CHANNEL_CAP = 256` popped one old frame at a time (`pop_front` with `10 ms` sleep polling) and performed four full-frame `8.29 MB` copies across JNI per frame (`~33 MB/frame` GC churn).
-   - **Host**: `x11_capture_shim.c` merged all XDamage rects into a single full-screen bounding box, converted all `1920x1080` pixels from BGRA to RGBA, cloned the `8.29 MB` buffer every frame, and slept the full `frame_interval()` without subtracting encode duration, ratcheting FPS down to `5–8 FPS`.
+   - **Host**: `x11_capture_shim.c` merged all XDamage rects into a single full-screen bounding box, converted all `1920x1080` pixels from BGRA to RGBA, cloned the `8.29 MB` buffer every frame, and slept the full `frame_interval()` without subtracting encode duration, ratcheting FPS down to `5-8 FPS`.
 3. **Desktop Tab Ergonomics**: Mode controls belong at the top (with an optional **Fullscreen** toggle that hides Android system bars and the 5-tab navigation bar), while the empty bottom space should house the **`Keys` shortcut bar + a direct inline keyboard input row** permanently anchored at the bottom in both Portrait and Landscape (and in both Fullscreen and Normal modes).
 
 ## 2. Goals, Non-Goals & Anti-Goals

@@ -4,7 +4,7 @@
 
 **Goal:** Build **BANYUX Desktop Remote** (`org.banyux.DesktopRemote`, `v0.1.0`, `GPL-3.0-or-later`), a lightweight, non-root Linux remote access suite uniting **Shell Only** (interactive PTY with zero capture/codec overhead), **Desktop Mode** (X11 MIT-SHM + `XDamage` + hybrid `DirtyTiles`/OpenH264 streaming + `XTest` input + honest Wayland portal boundary), and **Chunked File Transfer** over a single mutual-TLS 1.3 multiplexed TCP connection across LAN and VPN overlays.
 
-**Architecture:** Four cohesive Cargo workspace crates (`crates/remote-core`, `crates/remote-backends`, `apps/host-service`, `apps/desktop-client`) communicate over `BDR-Proto v1` — a single configurable TCP port (`49420`, disabled by default) running `rustls` TLS 1.3 with two ALPN modes (`banyux-remote-pair/1` with `RFC 8446` TLS Exporter HMAC + SAS host-owner approval, and `banyux-remote/1` with pinned Ed25519 SPKI mutual auth) and an 8-byte binary frame multiplexer scheduled by a 3-tier priority writer (`P0` Control/PTY/Input, `P1` droppable/coalesced DesktopVideo, `P2` `64 KiB` FileTransfer chunks). Desktop capture and codecs (`libopenh264`, `libturbojpeg`, `libzstd`) allocate lazily only during an active single-viewer Desktop Mode lease, while the native GTK4 Stitch UI (`banyux-remote-gtk`) embeds `vte-2.91-gtk4` and talks to the local host daemon over an event-driven `0600` `SO_PEERCRED` Unix socket (`$XDG_RUNTIME_DIR/banyux-remote/host.sock`) with zero polling timers.
+**Architecture:** Four cohesive Cargo workspace crates (`crates/remote-core`, `crates/remote-backends`, `apps/host-service`, `apps/desktop-client`) communicate over `BDR-Proto v1`, a single configurable TCP port (`49420`, disabled by default) running `rustls` TLS 1.3 with two ALPN modes (`banyux-remote-pair/1` with `RFC 8446` TLS Exporter HMAC + SAS host-owner approval, and `banyux-remote/1` with pinned Ed25519 SPKI mutual auth) and an 8-byte binary frame multiplexer scheduled by a 3-tier priority writer (`P0` Control/PTY/Input, `P1` droppable/coalesced DesktopVideo, `P2` `64 KiB` FileTransfer chunks). Desktop capture and codecs (`libopenh264`, `libturbojpeg`, `libzstd`) allocate lazily only during an active single-viewer Desktop Mode lease, while the native GTK4 Stitch UI (`banyux-remote-gtk`) embeds `vte-2.91-gtk4` and talks to the local host daemon over an event-driven `0600` `SO_PEERCRED` Unix socket (`$XDG_RUNTIME_DIR/banyux-remote/host.sock`) with zero polling timers.
 
 **Tech Stack:** Rust (`edition = "2021"`, `rustc >= 1.78`), `tokio`, `rustls` + `tokio-rustls` + `rcgen` / `ed25519-dalek` (TLS 1.3 mTLS Ed25519), `hmac` + `sha2`, `serde` + `serde_json` + `toml`, `gtk4` (`0.9`, `v4_10`), `pkg-config` C FFI (`vte-2.91-gtk4`, `libsecret-1`, `x11`, `xext`, `xdamage`, `xfixes`, `xrandr`, `xtst`, `openh264`, `libturbojpeg`, `libzstd`), `libc` (`openpty`, `TIOCSWINSZ`, `getifaddrs`, `O_NOFOLLOW`, `SO_PEERCRED`).
 
@@ -59,7 +59,7 @@
 - [ ] **Step 1: Scaffold 4-crate Cargo workspace and write failing Stage 1 integration & DoS tests in `tests/stage1_shell_lan_tests.rs`**
   - Test 1 (`mtls_shell_session_executes_commands_resizes_pty_and_reaps_on_disconnect`): Starts `HostServer` on `127.0.0.1:0` trusting client `DeviceIdentity`, connects `RemoteClientSession::connect_pinned`, runs `echo BDR_STAGE1_OK` and `tput cols` / `stty size` after `PtyResize { cols: 132, rows: 43 }`, verifies output, disconnects, and verifies PTY child PID no longer exists (`kill(pid, 0) == -1`) and zero X11/codec allocations exist.
   - Test 2 (`untrusted_client_cert_and_wrong_host_pin_fail_in_tls_handshake`): Connecting an untrusted `DeviceIdentity` or connecting with a mismatched pinned `host_spki_sha256` returns `Err(RemoteError::Tls(_))` / `AuthenticationFailed` before any `ControlMessage` is processed.
-  - Test 3 (`oversized_frame_header_over_2mib_is_rejected_without_allocation` — **Review Focus #1**): Feeding an 8-byte header `[0x01, 0x01, 0x00, 0x00, 0x7F, 0xFF, 0xFF, 0xFF]` into `read_frame` immediately returns `Err(RemoteError::ProtocolViolation(_))` without allocating `2 GiB`.
+  - Test 3 (`oversized_frame_header_over_2mib_is_rejected_without_allocation`, **Review Focus #1**): Feeding an 8-byte header `[0x01, 0x01, 0x00, 0x00, 0x7F, 0xFF, 0xFF, 0xFF]` into `read_frame` immediately returns `Err(RemoteError::ProtocolViolation(_))` without allocating `2 GiB`.
   - Test 4 (`root_euid_is_rejected`): `ensure_not_root(0)` returns `Err(RemoteError::SafetyViolation(_))` while `ensure_not_root(1000)` returns `Ok(())`.
 
 - [ ] **Step 2: Run `cargo test --test stage1_shell_lan_tests` to verify RED failure**
@@ -103,9 +103,9 @@
 
 - [ ] **Step 1: Write failing Stage 2 pairing, MITM, rate-limit, and live-revocation tests in `tests/stage2_pairing_and_security_tests.rs`**
   - Test 1 (`full_pairing_flow_with_tls_exporter_sas_and_owner_approval_persists_device`): Generates `180s` code on host, pairs client over `ALPN_PAIR`, verifies identical 6-char SAS on host & client, approves via `HostRegistry` / IPC callback, then connects over `ALPN_SESSION` and runs a shell command; attempting an ungranted permission (`DESKTOP_VIEW` when only `SHELL` granted) returns `PermissionDenied`.
-  - Test 2 (`mitm_relayed_pairing_proof_across_different_tls_exporter_is_rejected` — **Review Focus #2**): Valid `proof_hmac` computed over connection A's `tls_exporter` and replayed on connection B (`tls_exporter_b != tls_exporter_a`) fails with `AuthenticationFailed`.
+  - Test 2 (`mitm_relayed_pairing_proof_across_different_tls_exporter_is_rejected`, **Review Focus #2**): Valid `proof_hmac` computed over connection A's `tls_exporter` and replayed on connection B (`tls_exporter_b != tls_exporter_a`) fails with `AuthenticationFailed`.
   - Test 3 (`expired_code_and_sixth_brute_force_attempt_are_rejected_and_logged`): Ticket with `ttl = 0ms` rejects immediately; 5 bad proofs burn the ticket and trigger `RateLimited` on attempt 6, writing structured entries to `security.log` (`mode == 0o600`).
-  - Test 4 (`live_revocation_aborts_active_shell_under_250ms_and_blocks_reconnect` — **Review Focus #4a**): While a paired client holds an open `ShellPty`, calling `host.revoke_device(client_id)` terminates the TCP/TLS stream and reaps the PTY child in `< 250 ms`, and subsequent reconnect fails in TLS handshake.
+  - Test 4 (`live_revocation_aborts_active_shell_under_250ms_and_blocks_reconnect`, **Review Focus #4a**): While a paired client holds an open `ShellPty`, calling `host.revoke_device(client_id)` terminates the TCP/TLS stream and reaps the PTY child in `< 250 ms`, and subsequent reconnect fails in TLS handshake.
   - Test 5 (`identity_file_fallback_rejects_group_or_world_readable_key`): `0644` `identity.key` returns `Err(RemoteError::SafetyViolation(_))`.
 
 - [ ] **Step 2: Run `cargo test --test stage2_pairing_and_security_tests` to verify RED failure**
@@ -116,7 +116,7 @@
   - Extract 32-byte exporter material via `rustls::ConnectionCommon::export_keying_material(&mut out, b"EXPORTER-banyux-pair-v1", None)` on both sides of the `ALPN_PAIR` TLS connection.
   - Store per-session `(device_id, Arc<AtomicU32>, CancellationToken)` in `HostServer` so `update_permissions` mutates live capabilities atomically and `revoke_device` fires `cancel()` immediately.
 
-- [ ] **Step 4: Verify GREEN across Stage 1–2 tests, Clippy, and rustfmt**
+- [ ] **Step 4: Verify GREEN across Stage 1-2 tests, Clippy, and rustfmt**
   - Run: `cargo fmt --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --all && cargo clippy --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --test stage1_shell_lan_tests --test stage2_pairing_and_security_tests`
   - Expected: `100%` pass, `0` warnings.
 
@@ -151,7 +151,7 @@
 - [ ] **Step 3: Implement `network.rs` (`getifaddrs` + `/sys/class/net` inspection, `validate_bind_addrs`, `connect_with_profile`) and `banyux-remote doctor` / `--bind` CLI**
   - Use `libc::getifaddrs` (RAII `freeifaddrs`) so discovery uses zero external subprocesses (`ip`/`ifconfig` not required).
 
-- [ ] **Step 4: Verify GREEN across Stage 1–3 tests, Clippy, and rustfmt**
+- [ ] **Step 4: Verify GREEN across Stage 1-3 tests, Clippy, and rustfmt**
   - Run: `cargo fmt --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --all && cargo clippy --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --test stage3_network_overlay_tests`
   - Expected: `3 passed; 0 failed`, `0` warnings.
 
@@ -177,7 +177,7 @@
 - [ ] **Step 1: Write failing Stage 4 upload/download, SHA-256, cancellation, overwrite, and traversal/dotdir tests in `tests/stage4_file_transfer_tests.rs`**
   - Test 1 (`chunked_upload_and_download_verify_sha256_and_enforce_overwrite_policies`): Uploads a `300 KiB` binary payload (5 chunks) over TLS 1.3, verifies SHA-256 match, verifies second upload with `RejectIfExists` fails without clobbering, `RenameUnique` creates `payload (1).bin`, and download retrieves byte-identical data.
   - Test 2 (`mid_transfer_cancel_unlinks_partial_temp_file_and_permission_gate_blocks_unauthorized`): Cancelling after chunk 2 unlinks `.part.*` on host; revoking `FILE_WRITE` rejects upload immediately with `PermissionDenied`.
-  - Test 3 (`rejects_path_traversal_symlinks_and_sensitive_dotdirs` — **Review Focus #3**): Upload filenames `../escape.sh`, `/etc/passwd`, `sub/file`, or writing into a symlinked subdir fail with `SafetyViolation`; download requests for `~/.ssh/id_ed25519`, `~/.gnupg/secring`, `~/.config/banyux-desktop-remote/identity.key`, and `~/.local/share/keyrings/login.keyring` fail with `SafetyViolation`.
+  - Test 3 (`rejects_path_traversal_symlinks_and_sensitive_dotdirs`, **Review Focus #3**): Upload filenames `../escape.sh`, `/etc/passwd`, `sub/file`, or writing into a symlinked subdir fail with `SafetyViolation`; download requests for `~/.ssh/id_ed25519`, `~/.gnupg/secring`, `~/.config/banyux-desktop-remote/identity.key`, and `~/.local/share/keyrings/login.keyring` fail with `SafetyViolation`.
 
 - [ ] **Step 2: Run `cargo test --test stage4_file_transfer_tests` to verify RED failure**
   - Run: `cargo test --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --test stage4_file_transfer_tests`
@@ -217,7 +217,7 @@
   - Test 1 (`x11_shm_xdamage_captures_initial_frame_emits_none_when_static_and_detects_drawn_rect_with_zero_shm_leak`): Under Xvfb, opens `X11CaptureBackend`, receives initial full frame, verifies immediate second poll on unchanged screen returns `Ok(None)` (`0` bytes encoded!), draws a colored X11 window/rectangle, verifies `XDamage` emits only the damaged bounding box, drops backend, and verifies attached System V SHM segment is removed (`shmctl(IPC_RMID)`).
   - Test 2 (`dirty_tiles_turbojpeg_zstd_and_openh264_roundtrip_encode_decode`): Encodes and decodes synthetic `640x360` desktop frames with both `CodecKind::DirtyTiles` and `CodecKind::OpenH264`, asserting decoded dimensions and pixel fidelity (PSNR / region color match).
   - Test 3 (`wayland_session_env_returns_honest_unsupported_backend_error`): Probing/opening capture with synthetic `XDG_SESSION_TYPE=wayland` (without falling back to fake black frames) returns `Err(RemoteError::UnsupportedBackend(_))` containing an actionable Wayland message.
-  - Test 4 (`single_viewer_lease_preempts_same_device_reconnect_and_rejects_second_device` — **Review Focus #4b**): Device A holds Desktop Mode lease; Device B requesting Desktop Mode receives `Err(RemoteError::SessionBusy(_))`; Device A reconnecting preempts its own prior lease and streams immediately.
+  - Test 4 (`single_viewer_lease_preempts_same_device_reconnect_and_rejects_second_device`, **Review Focus #4b**): Device A holds Desktop Mode lease; Device B requesting Desktop Mode receives `Err(RemoteError::SessionBusy(_))`; Device A reconnecting preempts its own prior lease and streams immediately.
 
 - [ ] **Step 2: Run `xvfb-run -a cargo test --test stage5_desktop_capture_and_codec_tests` to verify RED failure**
   - Run: `xvfb-run -a cargo test --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --test stage5_desktop_capture_and_codec_tests`
@@ -254,7 +254,7 @@
 - [ ] **Step 1: Write failing Stage 6 X11 pointer/key injection, permission gate, lock-policy gate, and disconnect auto-release tests in `tests/stage6_remote_input_tests.rs`**
   - Test 1 (`x11_xtest_moves_pointer_and_injects_keys_only_when_desktop_input_permitted`): Under Xvfb, sends `InputEvent::Move { x_norm: 32768, y_norm: 32768, monitor: 0 }`, queries `XQueryPointer` on root window to assert pointer moved to screen center `(w/2, h/2)`; toggling off `DESKTOP_INPUT` rejects subsequent input with `PermissionDenied`.
   - Test 2 (`locked_session_policy_blocks_when_disallowed_or_inactive_vt`): Enforces `SessionLocked` when `allow_desktop_when_locked == false && locked == true` or when `LockState::LockedOnSeparateGreeterVt` (`active == false`), while permitting input + DPMS wake when `allow_desktop_when_locked == true && active == true`.
-  - Test 3 (`disconnect_automatically_releases_all_depressed_keys_and_buttons` — **Review Focus #5**): Injects `Key { keysym: XK_Shift_L, pressed: true }` and `Button { button: 1, pressed: true }`, drops `X11InputInjector` without sending release events, and queries `XQueryKeymap` / `XQueryPointer` on Xvfb to prove `Shift_L` and Button 1 are both released (`0` stuck keys/buttons).
+  - Test 3 (`disconnect_automatically_releases_all_depressed_keys_and_buttons`, **Review Focus #5**): Injects `Key { keysym: XK_Shift_L, pressed: true }` and `Button { button: 1, pressed: true }`, drops `X11InputInjector` without sending release events, and queries `XQueryKeymap` / `XQueryPointer` on Xvfb to prove `Shift_L` and Button 1 are both released (`0` stuck keys/buttons).
 
 - [ ] **Step 2: Run `xvfb-run -a cargo test --test stage6_remote_input_tests` to verify RED failure**
   - Run: `xvfb-run -a cargo test --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --test stage6_remote_input_tests`
@@ -365,7 +365,7 @@
 
 - [ ] **Step 3: Author `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, all 8 `docs/*.md` guides, and record the real measured Celeron N4020 benchmark numbers into `docs/resource-budget.md` and `docs/superpowers/reports/2026-12-07-banyux-desktop-remote-audit-report.md`**
 
-- [ ] **Step 4: Run complete workspace verification suite sequentially (fmt, clippy, Stages 1–9 tests)**
+- [ ] **Step 4: Run complete workspace verification suite sequentially (fmt, clippy, Stages 1-9 tests)**
   - Run: `cargo fmt --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --all -- --check && cargo clippy --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml --all-targets -- -D warnings && xvfb-run -a cargo test --manifest-path /home/mukti/Projects/SO/banyux-desktop-remote/Cargo.toml -- --test-threads=1`
   - Expected: `100%` pass across all 9 stage test suites, `0` Clippy warnings, clean working tree.
 

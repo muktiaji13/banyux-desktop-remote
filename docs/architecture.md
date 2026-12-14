@@ -47,7 +47,7 @@ BANYUX Desktop Remote is structured as a modular 4-crate Rust workspace separati
 Subsystems exist only while actively used by an authorized stream:
 - **Idle Host (`8.29 MiB` RSS)**: Holds only a single async `TcpListener`, the `0600` local Unix control socket (`$XDG_RUNTIME_DIR/banyux-remote/host.sock`), and in-memory SPKI trust set. Zero X11 display connections, zero SHM segments, and zero polling tasks run.
 - **Shell Only (`8.62 MiB` RSS)**: Allocates a kernel PTY master/slave pair (`openpty`) wrapped in Tokio's event-driven `AsyncFd`. No display server or codec library is touched. When dropped, `ActivePtyEntry::drop` sends `SIGHUP` -> `SIGTERM` -> `SIGKILL` to the process group and `waitpid`-reaps the child (`0` zombies).
-- **Desktop Mode (`16.81–34.14 MiB` RSS)**: Acquires the exclusive `DesktopLeaseGuard` (`max_desktop_viewers = 1`, with automatic stale-lease preemption when the same `device_id` reconnects), opens a dedicated X11 connection + `MIT-SHM` buffer (immediately marked `shmctl(IPC_RMID)` so even `SIGKILL` leaves zero kernel SHM leaks), and encodes only `XDamage`-reported dirty rectangles.
+- **Desktop Mode (`16.81-34.14 MiB` RSS)**: Acquires the exclusive `DesktopLeaseGuard` (`max_desktop_viewers = 1`, with automatic stale-lease preemption when the same `device_id` reconnects), opens a dedicated X11 connection + `MIT-SHM` buffer (immediately marked `shmctl(IPC_RMID)` so even `SIGKILL` leaves zero kernel SHM leaks), and encodes only `XDamage`-reported dirty rectangles.
 
 ### 2. Three-Tier Priority Frame Scheduler
 All six logical channels multiplex over a single TLS 1.3 TCP connection (`TCP_NODELAY`) governed by `spawn_priority_writer`:

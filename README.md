@@ -1,6 +1,6 @@
 # BANYUX Desktop Remote (`org.banyux.DesktopRemote`)
 
-**BANYUX Desktop Remote** (`v0.1.1`) adalah aplikasi **Remote Terminal (`Shell Only`)**, **Remote Layar Penuh (`Desktop Mode`)**, dan **Transfer File Terenkripsi (`Mutual TLS 1.3`)** super ringan (`~8.3 MiB` RAM idle, `~5%` CPU saat streaming) buatan native **Rust + GTK4 + VTE4 + Kotlin Android** untuk **BANYUX OS**, **Ubuntu/Debian**, **Arch Linux**, dan **HP Android**.
+**BANYUX Desktop Remote** (`v0.1.1`) adalah aplikasi **Remote Terminal (`Shell Only`)**, **Remote Fullscreen (`Desktop Mode`)**, dan **Transfer File Terenkripsi (`Mutual TLS 1.3`)** ringan (`~8.3 MiB` RAM idle, `~5%` CPU saat streaming) buatan native **Rust + GTK4 + VTE4 + Kotlin Android** untuk **BANYUX OS**, **Ubuntu/Debian**, **Arch Linux**, dan **HP Android**.
 
 Licensed under **GPL-3.0-or-later** (`Copyright (C) 2026 Mukutist`).
 
@@ -14,8 +14,8 @@ Licensed under **GPL-3.0-or-later** (`Copyright (C) 2026 Mukutist`).
 | No | Komponen Wajib | Status | Kegunaan & Cara Cek / Pasang |
 | :-: | :--- | :---: | :--- |
 | **1** | **TAILSCALE VPN** *(Laptop & HP Android)* | **WAJIB** *(untuk akses beda jaringan / dari kampus / kuota seluler)* | Harus terpasang & login ke **1 akun Tailscale yang sama** di Laptop Linux dan di HP Android (Play Store / F-Droid). *(Jika hanya dipakai di 1 Wi-Fi kos/rumah yang sama, koneksi LAN langsung jalan tanpa VPN).* |
-| **2** | **SESI DESKTOP X11 / XORG** | **WAJIB** *(khusus fitur layar `Desktop Mode`)* | Gunakan sesi berbasis **X11** (XFCE, GNOME on Xorg, KDE Plasma X11, Cinnamon, MATE, i3 — cek `echo $XDG_SESSION_TYPE` = `x11`). *(Pada Wayland murni, **Shell Terminal** & **File Transfer** tetap jalan 100%, tapi layar Desktop Mode butuh X11 di `v0.1.x`).* |
-| **3** | **LIBRARY RUNTIME LINUX** | **WAJIB** *(di Laptop Linux `x86_64`)* | `GTK4`, `VTE4`, `OpenH264`, `TurboJPEG`, `Zstd`, `Libsecret`, `X11/XTest/XDamage` — **otomatis terpasang** jika install lewat `.deb`, atau jalankan perintah `pacman` di bawah untuk Arch Linux. |
+| **2** | **SESI DESKTOP X11 / XORG** | **WAJIB** *(khusus fitur layar `Desktop Mode`)* | Gunakan sesi berbasis **X11** (XFCE, GNOME on Xorg, KDE Plasma X11, Cinnamon, MATE, i3; cek `echo $XDG_SESSION_TYPE` = `x11`). *(Pada Wayland murni, **Shell Terminal** & **File Transfer** tetap jalan 100%, tapi layar Desktop Mode butuh X11 di `v0.1.x`).* |
+| **3** | **LIBRARY RUNTIME LINUX** | **WAJIB** *(di Laptop Linux `x86_64`)* | `GTK4`, `VTE4`, `OpenH264`, `TurboJPEG`, `Zstd`, `Libsecret`, `X11/XTest/XDamage` (**otomatis terpasang** jika install lewat `.deb`, atau jalankan perintah `pacman` di bawah untuk Arch Linux). |
 | **4** | **ANDROID `8.0+` (Oreo ke atas)** | **WAJIB** *(untuk aplikasi HP)* | Mendukung HP Android `arm64-v8a` & emulator `x86_64` (`banyux-remote-v0.1.1.apk`). |
 
 ### Perintah Pasang Aplikasi Wajib (`Tailscale` + Runtime) di Laptop:
@@ -40,14 +40,14 @@ Licensed under **GPL-3.0-or-later** (`Copyright (C) 2026 Mukutist`).
 
 # 📦 TUTORIAL PASANG & SETUP LENGKAP
 
-Unduh file rilis terbaru dari halaman **[GitHub Releases](https://github.com/muktiaji13/banyux-desktop-remote/releases/latest)**:
+Download file rilis terbaru dari halaman **[GitHub Releases](https://github.com/muktiaji13/banyux-desktop-remote/releases/latest)**:
 - **`banyux-desktop-remote_0.1.1_amd64.deb`** -> untuk Ubuntu / BANYUX OS / Debian / Mint
 - **`install.sh`** atau **`banyux-desktop-remote-linux-amd64.tar.gz`** -> untuk Arch Linux / Fedora / semua distro `x86_64`
 - **`banyux-remote-v0.1.1.apk`** -> untuk HP Android (`Android 8.0+`, ukuran `~6.7 MiB`, sudah di-sign siap pasang)
 
-### Langkah 1 — Pasang di Laptop Linux
+### Langkah 1: Pasang di Laptop Linux
 
-- **Cara A: Pakai File `.deb` (Ubuntu / BANYUX OS / Debian / Mint — Paling Gampang)**
+- **Cara A: Pakai File `.deb` (Ubuntu / BANYUX OS / Debian / Mint, Paling Gampang)**
   ```bash
   sudo apt update
   sudo apt install -y ./banyux-desktop-remote_0.1.1_amd64.deb
@@ -67,20 +67,20 @@ Unduh file rilis terbaru dari halaman **[GitHub Releases](https://github.com/muk
   sudo ./install.sh
   ```
 
-### Langkah 2 — Pasang APK di HP Android
-1. Download **`banyux-remote-v0.1.1.apk`** dari **[GitHub Releases](https://github.com/muktiaji13/banyux-desktop-remote/releases/latest)** di HP Android lalu ketuk untuk menginstal *(atau lewat USB: `adb install -r banyux-remote-v0.1.1.apk`)*.
+### Langkah 2: Pasang APK di HP Android
+1. Download **`banyux-remote-v0.1.1.apk`** dari **[GitHub Releases](https://github.com/muktiaji13/banyux-desktop-remote/releases/latest)** di HP Android lalu tap untuk install *(atau lewat USB: `adb install -r banyux-remote-v0.1.1.apk`)*.
 2. Pasang aplikasi **Tailscale** dari Play Store / F-Droid di HP dan login ke **akun yang sama** dengan laptop.
 
-### Langkah 3 — Aktifkan Host & Pairing Pertama Kali (`Cukup 1x Seumur Hidup`)
+### Langkah 3: Aktifkan Host & Pairing Pertama Kali (`Cukup 1x Seumur Hidup`)
 
 Jalankan di terminal laptop sebagai **user biasa** (jangan pakai `sudo` saat menjalankan `banyux-remote-host`):
 
 ```bash
-# 1. Cek IP Tailscale (100.x.y.z) & IP Wi-Fi lokal laptop kamu
+# 1. Cek IP Tailscale (100.x.y.z) & IP Wi-Fi local laptop kamu
 tailscale ip -4
 ip -4 -br addr show
 
-# 2. Buat konfigurasi agar laptop siap diakses dari Wi-Fi lokal MAUPUN Tailscale
+# 2. Buat konfigurasi agar laptop siap diakses dari Wi-Fi local MAUPUN Tailscale
 mkdir -p ~/.config/banyux-desktop-remote ~/Public ~/Downloads
 cat > ~/.config/banyux-desktop-remote/config.toml <<EOF
 schema_version = 1
@@ -149,7 +149,7 @@ Sekarang buka aplikasi **BANYUX Remote** di HP Android (tab **Devices**):
 | Idle Host (`0` sessions) | **`8.29 MiB` RSS** · **`0.00%` CPU** · `0` SHM segments |
 | Active Shell Only (`PTY` session) | **`8.62 MiB` RSS** · `0` SHM segments |
 | Desktop Mode (`1280x720` Static, `DirtyTiles`) | **`16.81 MiB` RSS** · **`0.00%` CPU** · `1` SHM segment |
-| Desktop Mode (`1280x720` Motion, `DirtyTiles`) | **`20.37 MiB` RSS** · **`~5–7%` CPU** |
+| Desktop Mode (`1280x720` Motion, `DirtyTiles`) | **`20.37 MiB` RSS** · **`~5-7%` CPU** |
 | Desktop Mode (`1280x720` Stream, `OpenH264`) | **`34.14 MiB` RSS** |
 | Post-Disconnect Cleanup | `0` SHM segments · `13` FDs (exact return to baseline) |
 

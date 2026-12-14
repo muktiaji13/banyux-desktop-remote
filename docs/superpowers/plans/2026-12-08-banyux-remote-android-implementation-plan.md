@@ -199,7 +199,7 @@ Expected: FAIL (unimplemented `VtScreen` / `AndroidDirtyTilesCompositor`).
 
 - [ ] **Step 3: Implement `vt_screen.rs` and `dirty_tiles_android.rs`**
 
-- `vt_screen.rs`: Full state-machine parser (`Ground`, `Utf8Partial`, `Esc`, `Csi`, `Osc`) handling UTF-8 1–4 byte sequences across boundaries, CSI `A/B/C/D/E/F/G/H/f/J/K/L/M/P/S/T/d/m/r/h/l`, DEC private modes `?25h/?25l` and `?1049h/?1049l` (`?47h/?47l`), SGR `0, 1, 4, 7, 22, 24, 27, 30..37, 38;5;n, 38;2;r;g;b, 39, 40..47, 48;5;n, 48;2;r;g;b, 49, 90..97, 100..107`, scrollback `VecDeque<Vec<VtCell>>` capped at `2,000` lines, and `encode_special_key` (`ESC`, `TAB`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `HOME`, `END`, `PGUP`, `PGDN`, `F1..F12`, `CTRL+<ch>`, `ALT+<ch>`).
+- `vt_screen.rs`: Full state-machine parser (`Ground`, `Utf8Partial`, `Esc`, `Csi`, `Osc`) handling UTF-8 1-4 byte sequences across boundaries, CSI `A/B/C/D/E/F/G/H/f/J/K/L/M/P/S/T/d/m/r/h/l`, DEC private modes `?25h/?25l` and `?1049h/?1049l` (`?47h/?47l`), SGR `0, 1, 4, 7, 22, 24, 27, 30..37, 38;5;n, 38;2;r;g;b, 39, 40..47, 48;5;n, 48;2;r;g;b, 49, 90..97, 100..107`, scrollback `VecDeque<Vec<VtCell>>` capped at `2,000` lines, and `encode_special_key` (`ESC`, `TAB`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `HOME`, `END`, `PGUP`, `PGDN`, `F1..F12`, `CTRL+<ch>`, `ALT+<ch>`).
 - `dirty_tiles_android.rs`: Parses `EncodedVideoPacket` 8-byte header (`codec_id == 1`, `1..=4096` bounds), validates `tile_count <= 2048`, `rw * rh <= 64 * 64` for `TILE_ZSTD_LOSSLESS` (`1`), cumulative pixel cap `2 * width * height`, decompresses Zstd tiles with `ruzstd::decoding::StreamingDecoder` reading exact `rw * rh * 4` bytes (rejecting trailing bomb bytes), delegates `TILE_TURBOJPEG_444` (`2`) to `decode_jpeg_rgba`, and blits tiles into `canvas_rgba`.
 
 - [ ] **Step 4: Run tests and Clippy**
@@ -319,7 +319,7 @@ git commit -m "build(android): add reproducible Android SDK/NDK setup and multi-
 
 ---
 
-### Task 5: Android Gradle Project Core — Keystore Identity Store, `OverlayDetector`, `TrackpadGestureEngine`, `RemoteSessionService` & JVM Unit Tests
+### Task 5: Android Gradle Project Core: Keystore Identity Store, `OverlayDetector`, `TrackpadGestureEngine`, `RemoteSessionService` & JVM Unit Tests
 
 **Files:**
 - Create: `android/settings.gradle.kts`
@@ -446,7 +446,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ! grep -rnE '\.(unwrap|expect)\(' crates/*/src apps/*/src
 ```
 Expected:
-- APK size `< 10,485,760` bytes (`~4–8 MiB`).
+- APK size `< 10,485,760` bytes (`~4-8 MiB`).
 - Both `arm64-v8a` and `x86_64` `libbanyux_remote_jni.so` present.
 - `aapt2 dump permissions` lists **only** the 5 approved permissions (`0` `RECEIVE_BOOT_COMPLETED`, `0` `READ_EXTERNAL_STORAGE`/`MANAGE_EXTERNAL_STORAGE`, `0` location/camera/mic).
 - All Rust + JVM tests green, `0` Clippy warnings, `0` `.unwrap()`/`.expect()` in production Rust sources.

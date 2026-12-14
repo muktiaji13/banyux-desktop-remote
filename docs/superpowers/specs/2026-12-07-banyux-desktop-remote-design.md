@@ -1,4 +1,4 @@
-# BANYUX Desktop Remote — Stage 0 Architecture, Wire Protocol & Security Specification
+# BANYUX Desktop Remote: Stage 0 Architecture, Wire Protocol & Security Specification
 
 - **Project Name:** BANYUX Desktop Remote
 - **Application ID:** `org.banyux.DesktopRemote`
@@ -20,7 +20,7 @@
 BANYUX Desktop Remote provides a lightweight, cryptographically authenticated, non-root remote access suite for Linux users who want to access their personal workstation or laptop (e.g., an Arch Linux or BANYUX OS laptop at a dorm/home) from another computer or terminal (e.g., at campus) over a **Local Area Network (LAN)** or an existing **VPN Overlay** (WireGuard, Tailscale, NetBird) **without** relying on a private cloud relay, VPS, port-forwarding, or mandatory BANYUX cloud account.
 
 It unifies two operating modes over a single device identity, pairing, permission, and encrypted transport layer:
-1. **Shell Only Mode:** Interactive PTY terminal session running in the host user's normal unprivileged account while the local desktop continues running untouched — with **zero** screen capture threads and **zero** video encoder allocations.
+1. **Shell Only Mode:** Interactive PTY terminal session running in the host user's normal unprivileged account while the local desktop continues running untouched, with **zero** screen capture threads and **zero** video encoder allocations.
 2. **Desktop Mode:** Live view and keyboard/mouse control of the active desktop session with adaptive FPS/resolution, tearing down 100% of capture/encoder allocations immediately on disconnect.
 3. **Shared Chunked File Transfer:** Bidirectional upload/download over the same encrypted connection with progress reporting, cancellation, SHA-256 verification, symlink/traversal defense, and explicit overwrite safety.
 
@@ -62,23 +62,23 @@ Audited directly on the primary target host (`2026-12-07`):
 
 ### 2.1 Resource Budget Targets (To Be Verified Empirically on Celeron N4020)
 - **Disabled Host:** `0 B` RSS, `0` processes, `0` open ports.
-- **Idle Host Service (`banyux-remote-host` listening, 0 clients):** Design target `5–20 MiB` RSS, `0.0%` steady CPU (pure async `epoll` wait, zero background polling timers).
-- **Active Shell Only Host (1 PTY client):** Design target `10–40 MiB` RSS, `0` X11/Wayland/codec allocations.
-- **Active Desktop Mode Host (static desktop via `XDamage`):** Design target `20–50 MiB` RSS, `< 2%` CPU while screen has zero damage events.
-- **Active Desktop Mode Host (`720p`/`1080p` motion, adaptive `10–30 FPS`):** Design target `30–150 MiB` RSS; automatic frame-drop & resolution downscale (`100%` → `75%` → `50%`) when encode time or network send latency exceeds frame budget.
+- **Idle Host Service (`banyux-remote-host` listening, 0 clients):** Design target `5-20 MiB` RSS, `0.0%` steady CPU (pure async `epoll` wait, zero background polling timers).
+- **Active Shell Only Host (1 PTY client):** Design target `10-40 MiB` RSS, `0` X11/Wayland/codec allocations.
+- **Active Desktop Mode Host (static desktop via `XDamage`):** Design target `20-50 MiB` RSS, `< 2%` CPU while screen has zero damage events.
+- **Active Desktop Mode Host (`720p`/`1080p` motion, adaptive `10-30 FPS`):** Design target `30-150 MiB` RSS; automatic frame-drop & resolution downscale (`100%` → `75%` → `50%`) when encode time or network send latency exceeds frame budget.
 
 ---
 
 ## 3. Architectural Approaches Evaluated
 
-### Option A (Selected) — Multiplexed TLS 1.3 (`tokio` + `rustls` mTLS Ed25519) over Single TCP Port + Hybrid `XDamage` (`DirtyTiles` TurboJPEG/Zstd + `OpenH264`) + Pure GTK4 Stitch & `VTE4`
+### Option A (Selected): Multiplexed TLS 1.3 (`tokio` + `rustls` mTLS Ed25519) over Single TCP Port + Hybrid `XDamage` (`DirtyTiles` TurboJPEG/Zstd + `OpenH264`) + Pure GTK4 Stitch & `VTE4`
 - **Mechanism:** Single configurable TCP listener secured by mutual TLS 1.3 (`rustls`). Application-level 8-byte binary framing multiplexes 6 logical channels with a 3-tier priority writer queue and latest-frame dropping on video backpressure. Desktop capture uses X11 MIT-SHM + `XDamage` dirty rectangles, encoding sparse UI/text updates as SIMD TurboJPEG/Zstd tiles (near-zero idle CPU, razor-sharp text) and full-screen motion via Cisco `libopenh264`. Client GUI uses pure GTK4 + `vte-2.91-gtk4` with BANYUX Stitch CSS.
-- **Trade-offs:** Requires priority scheduling (`16–64 KiB` max slice) so bulk file chunks never delay keystrokes over TCP — solved via bounded priority queues. Wins decisively on **campus Wi-Fi firewalls** and **Tailscale DERP TCP relays** where UDP/QUIC is throttled or blocked, and fits the 2-core Celeron N4020 CPU envelope.
+- **Trade-offs:** Requires priority scheduling (`16-64 KiB` max slice) so bulk file chunks never delay keystrokes over TCP, which is solved via bounded priority queues. Wins decisively on **campus Wi-Fi firewalls** and **Tailscale DERP TCP relays** where UDP/QUIC is throttled or blocked, and fits the 2-core Celeron N4020 CPU envelope.
 
-### Option B (Rejected) — QUIC (`quinn` UDP TLS 1.3) + `libvpx` VP8 Video Pipeline
+### Option B (Rejected): QUIC (`quinn` UDP TLS 1.3) + `libvpx` VP8 Video Pipeline
 - **Trade-offs:** Native transport-level stream isolation, but UDP/QUIC frequently degrades or fails over restrictive campus NATs/firewalls and VPN TCP fallback relays; `libvpx` software VP8 encoding also imposes higher CPU load on a 2-core Celeron N4020.
 
-### Option C (Rejected) — Dual-Socket (TCP Control/Shell/File + Encrypted UDP Video) + VA-API Hardware-First
+### Option C (Rejected): Dual-Socket (TCP Control/Shell/File + Encrypted UDP Video) + VA-API Hardware-First
 - **Trade-offs:** Lower GPU encode CPU when VA-API matches, but requires two ports across firewalls/VPN ACLs and suffers VA-API driver variance across distros (VA-API stays cleanly pluggable later behind `FrameEncoder`).
 
 ---
@@ -98,7 +98,7 @@ flowchart LR
     end
 
     subgraph Net["LAN or VPN Overlay (WireGuard / Tailscale / NetBird)"]
-        TLS["Single TCP Port (Default 49420) — Mutual TLS 1.3 (Ed25519 Pinning)"]
+        TLS["Single TCP Port (Default 49420): Mutual TLS 1.3 (Ed25519 Pinning)"]
     end
 
     subgraph Host["Remote Host (banyux-remote-host, non-root user)"]
@@ -180,23 +180,23 @@ banyux-desktop-remote/
 8-byte big-endian frame header (`MAX_PAYLOAD_LEN = 2 MiB`):
 `[channel: u8][msg_type: u8][stream_id: u16][payload_len: u32]`
 
-- **P0 (Highest — `Control 0x01`, `ShellPty 0x02`, `DesktopInput 0x04`, `Clipboard 0x06`):** Drained first (`<= 16 KiB` PTY slices) so interactive typing and mouse movement never stall.
-- **P1 (Real-Time — `DesktopVideo 0x05`):** Bounded latest-frame slot (capacity `2`); merges dirty regions or drops stale intermediate frames under TCP send backpressure so latency never snowballs on slow networks.
-- **P2 (Bulk — `FileTransfer 0x03`):** `64 KiB` chunks interleaved behind P0 and P1.
+- **P0 (Highest: `Control 0x01`, `ShellPty 0x02`, `DesktopInput 0x04`, `Clipboard 0x06`):** Drained first (`<= 16 KiB` PTY slices) so interactive typing and mouse movement never stall.
+- **P1 (Real-Time: `DesktopVideo 0x05`):** Bounded latest-frame slot (capacity `2`); merges dirty regions or drops stale intermediate frames under TCP send backpressure so latency never snowballs on slow networks.
+- **P2 (Bulk: `FileTransfer 0x03`):** `64 KiB` chunks interleaved behind P0 and P1.
 
 ---
 
 ## 6. Resolved Engineering Policies (Wayland Scope, Screen Lock, Concurrency & File Safety)
 
 1. **MVP Desktop Backend Scope (X11 Active + Honest Modular Wayland Boundary):**
-   - In MVP (Stages 5–8), **X11 (`XShm` + `XDamage` + `XFixes` + `XRandr` + `XTest`)** is the fully active capture & input backend (covering XFCE/X11 and Xorg sessions on Arch Linux, Ubuntu, and BANYUX OS).
+   - In MVP (Stages 5-8), **X11 (`XShm` + `XDamage` + `XFixes` + `XRandr` + `XTest`)** is the fully active capture & input backend (covering XFCE/X11 and Xorg sessions on Arch Linux, Ubuntu, and BANYUX OS).
    - **Wayland** implements the `DesktopCaptureBackend` / `DesktopInputBackend` traits with an honest session/D-Bus `org.freedesktop.portal.Desktop` (`ScreenCast` / `RemoteDesktop`) probe: **Shell Only** and **File Transfer** work 100% natively on Wayland, while requesting **Desktop Mode** on Wayland returns a clear, structured `UnsupportedBackend` diagnostic (never a black screen or silent failure) and avoids linking unused `libpipewire` C libraries in MVP packages.
 2. **Locked Host Screen Policy (`allow_desktop_when_locked`):**
-   - **Same-VT X11 Lockers & DPMS Blanking (`Active == true`, e.g. `xfce4-screensaver`, `xscreensaver`, `i3lock`):** Controlled by `allow_desktop_when_locked` in `config.toml` (default: `true`). When `true` and the client holds `desktop_view` + `desktop_input`, connecting wakes DPMS (`XResetScreenSaver`/`DPMSForceLevel`) and streams the lock screen so the owner at campus can type their real OS password to unlock their laptop; when set to `false`, host immediately suspends `DesktopVideo`/`DesktopInput` while `LockedHint == true`.
+   - **Same-VT X11 Lockers & DPMS Blanking (`Active == true`, e.g. `xfce4-screensaver`, `xscreensaver`, `i3lock`):** Controlled by `allow_desktop_when_locked` in `config.toml` (default: `true`). When `true` and the client holds `desktop_view` + `desktop_input`, connecting wakes DPMS (`XResetScreenSaver`/`DPMSForceLevel`) and streams the lock screen so the owner at campus can type their real OS password to sign back into their laptop; when set to `false`, host immediately suspends `DesktopVideo`/`DesktopInput` while `LockedHint == true`.
    - **Separate-VT System Greeters (`Active == false`, e.g. `light-locker` / `gdm` VT switch):** `probe.rs` detects `Active == false` and honestly returns `SessionLockedOnGreeterVt` (explaining that the display is on an isolated root greeter VT, while keeping `Shell Only` & `File Transfer` available if permitted).
 3. **Single Exclusive Desktop Mode Lease (`max_desktop_viewers = 1`):**
    - To stay strictly within the Celeron N4020 `< 150 MiB` RAM and 2-core CPU budget, at most **one** Desktop Mode stream runs at a time (`X11CaptureSession` + encoder allocated only while that lease is held).
-   - If the **same `device_id`** reconnects (e.g. after a transient Wi-Fi drop), its new session seamlessly preempts its own stale Desktop lease. If a **different paired device** requests Desktop Mode while busy, host returns `SessionBusy { active_device_name }` (host owner can kick/disconnect any session from `banyux-remote-gtk` or `banyux-remote-host`). Multiple concurrent `Shell Only` and `File Transfer` sessions remain supported.
+   - If the **same `device_id`** reconnects (e.g. after a transient Wi-Fi drop), its new session cleanly preempts its own stale Desktop lease. If a **different paired device** requests Desktop Mode while busy, host returns `SessionBusy { active_device_name }` (host owner can kick/disconnect any session from `banyux-remote-gtk` or `banyux-remote-host`). Multiple concurrent `Shell Only` and `File Transfer` sessions remain supported.
 4. **File Transfer Sandbox & Overwrite Safety:**
    - Uploads land strictly in `receive_dir` (default `~/Downloads/BanyuxRemote`, `0700`) via `O_NOFOLLOW` traversal-proof handles to `.part.<id>` temp files, verified by end-to-end `SHA-256`, with `RejectIfExists` default (plus `RenameUnique` or explicit `OverwriteConfirmed`).
    - Downloads are confined to `$HOME` (or configured `allowed_share_dirs`) and hard-block sensitive directories (`~/.ssh`, `~/.gnupg`, `~/.config/banyux-desktop-remote`, `~/.local/share/keyrings`).
@@ -207,12 +207,12 @@ banyux-desktop-remote/
 
 Each stage follows strict **RED → GREEN → REFACTOR** TDD, `cargo fmt`, `cargo clippy --all-targets -- -D warnings` (`0` warnings), `0` `.unwrap()`/`.expect()` in production crates, and honest verification before advancing:
 
-- **Stage 1 — Remote Shell LAN MVP:** Workspace scaffold, `remote-core` TLS 1.3 transport & 8-byte priority multiplexer, POSIX `pty.rs`, `banyux-remote-host` & `banyux-remote shell` interactive raw-TTY session (`0` capture/video allocations).
-- **Stage 2 — Device Pairing, Secret Service & Live Permissions:** Ed25519 identity + `libsecret-1`/`0600` storage, `ALPN pair/1` expiring OTP + TLS 1.3 exporter HMAC + SAS approval + rate limiting, live `PermissionsMask` enforcement, instant revocation, and `0600` `security.log`.
-- **Stage 3 — VPN Overlay & LAN Connectivity:** Interface discovery (`tailscale*`/`wg*`/`nb*`/`tun*`/LAN), connection profiles, latency diagnostics, and strict private-bind validation.
-- **Stage 4 — Chunked File Transfer:** `64 KiB` upload/download engine, progress & cancel, SHA-256 integrity, `O_NOFOLLOW` symlink/traversal & dotdir guards, and overwrite policies.
-- **Stage 5 — Desktop Capture & Adaptive Streaming:** `probe.rs`, X11 `XShm` + `XDamage` + `XFixes` + `XRandr`, `DirtyTiles` (TurboJPEG/Zstd) & `OpenH264` codecs, adaptive FPS/downscale governor, single-viewer lease, Wayland honest probe, and 100% SHM teardown on disconnect.
-- **Stage 6 — Remote Input:** `x11_input.rs` (`XTest` keysym/pointer/scroll), `desktop_input` live permission check, `allow_desktop_when_locked` / DPMS wake / inactive-VT detection, and automatic key/button release on disconnect.
-- **Stage 7 — Native GTK4 Client & Host Manager (`banyux-remote-gtk`):** BANYUX Stitch Dark/Light UI, `VteTerminal` Shell tab, `gtk4::Picture` Desktop viewer + HUD, File Transfer drawer, Pairing & Permissions manager over event-driven `host.sock` (`SO_PEERCRED`), verified under Xvfb.
-- **Stage 8 — Packaging & BANYUX OS Integration:** Arch `PKGBUILD`, Debian `build-deb.sh`, `banyux-remote-host.service` (disabled by default), `.desktop` + hicolor icons, `install.sh`/`uninstall.sh`, and Control Center IPC integration guide.
-- **Stage 9 — Real Celeron N4020 Performance & Security Audit:** Empirical Idle / Shell / Desktop RAM, CPU, startup, latency, bandwidth & disconnect-cleanup measurements on this Celeron N4020 host, full adversarial security suite, and complete `docs/*.md` + release notes.
+- **Stage 1: Remote Shell LAN MVP:** Workspace scaffold, `remote-core` TLS 1.3 transport & 8-byte priority multiplexer, POSIX `pty.rs`, `banyux-remote-host` & `banyux-remote shell` interactive raw-TTY session (`0` capture/video allocations).
+- **Stage 2: Device Pairing, Secret Service & Live Permissions:** Ed25519 identity + `libsecret-1`/`0600` storage, `ALPN pair/1` expiring OTP + TLS 1.3 exporter HMAC + SAS approval + rate limiting, live `PermissionsMask` enforcement, instant revocation, and `0600` `security.log`.
+- **Stage 3: VPN Overlay & LAN Connectivity:** Interface discovery (`tailscale*`/`wg*`/`nb*`/`tun*`/LAN), connection profiles, latency diagnostics, and strict private-bind validation.
+- **Stage 4: Chunked File Transfer:** `64 KiB` upload/download engine, progress & cancel, SHA-256 integrity, `O_NOFOLLOW` symlink/traversal & dotdir guards, and overwrite policies.
+- **Stage 5: Desktop Capture & Adaptive Streaming:** `probe.rs`, X11 `XShm` + `XDamage` + `XFixes` + `XRandr`, `DirtyTiles` (TurboJPEG/Zstd) & `OpenH264` codecs, adaptive FPS/downscale governor, single-viewer lease, Wayland honest probe, and 100% SHM teardown on disconnect.
+- **Stage 6: Remote Input:** `x11_input.rs` (`XTest` keysym/pointer/scroll), `desktop_input` live permission check, `allow_desktop_when_locked` / DPMS wake / inactive-VT detection, and automatic key/button release on disconnect.
+- **Stage 7: Native GTK4 Client & Host Manager (`banyux-remote-gtk`):** BANYUX Stitch Dark/Light UI, `VteTerminal` Shell tab, `gtk4::Picture` Desktop viewer + HUD, File Transfer drawer, Pairing & Permissions manager over event-driven `host.sock` (`SO_PEERCRED`), verified under Xvfb.
+- **Stage 8: Packaging & BANYUX OS Integration:** Arch `PKGBUILD`, Debian `build-deb.sh`, `banyux-remote-host.service` (disabled by default), `.desktop` + hicolor icons, `install.sh`/`uninstall.sh`, and Control Center IPC integration guide.
+- **Stage 9: Real Celeron N4020 Performance & Security Audit:** Empirical Idle / Shell / Desktop RAM, CPU, startup, latency, bandwidth & disconnect-cleanup measurements on this Celeron N4020 host, full adversarial security suite, and complete `docs/*.md` + release notes.

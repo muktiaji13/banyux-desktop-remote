@@ -34,5 +34,5 @@
 
 ## Screen Lock & Stuck-Key Safety
 
-- **Lock-State VT Policy**: `probe_desktop_session` queries `loginctl show-session` (`Active` and `LockedHint`). Same-VT X11 screen lockers (`Active=yes, LockedHint=yes`) are controllable when `allow_desktop_when_locked = true` (default, waking DPMS via `DPMSForceLevel` + `XResetScreenSaver` so the owner can unlock remotely). Separate-VT display-manager greeters (`Active=no`, e.g. LightDM switch-user VT) return `RemoteError::SessionLocked` cleanly without root access.
+- **Lock-State VT Policy**: `probe_desktop_session` queries `loginctl show-session` (`Active` and `LockedHint`). Same-VT X11 screen lockers (`Active=yes, LockedHint=yes`) are controllable when `allow_desktop_when_locked = true` (default, waking DPMS via `DPMSForceLevel` + `XResetScreenSaver` so the owner can sign back in remotely). Separate-VT display-manager greeters (`Active=no`, e.g. LightDM switch-user VT) return `RemoteError::SessionLocked` cleanly without root access.
 - **Deterministic Stuck-Key Auto-Release**: `X11InputInjector` records every depressed keycode and mouse button in `InputStateTracker`. Dropping the injector (on disconnect, stream stop, or live removal of `DESKTOP_INPUT`) automatically synthesizes `XTest` key-up and button-up events for all held inputs.

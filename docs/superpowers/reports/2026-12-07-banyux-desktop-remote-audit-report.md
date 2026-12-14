@@ -1,4 +1,4 @@
-# BANYUX Desktop Remote (`v0.1.0`) — Empirical Benchmark, QA & Security Audit Report
+# BANYUX Desktop Remote (`v0.1.0`): Empirical Benchmark, QA & Security Audit Report
 
 **Date:** 2026-12-08  
 **Application ID:** `org.banyux.DesktopRemote`  

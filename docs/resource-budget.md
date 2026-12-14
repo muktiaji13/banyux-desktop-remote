@@ -27,11 +27,11 @@ In accordance with Product Principle #10 (*No Fake Performance Claims*), all met
 
 | Lifecycle Regime | Spec Design Target | Measured Host `VmRSS` | Measured Host CPU | Open FDs | `SYSV` SHM Segments |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **A. Idle Host Daemon** (`0` clients) | `5–20 MB` | **`8.29 MiB`** | **`0.00%`** | `13` | **`0`** |
-| **B. Active Shell Only** (mTLS 1.3 + PTY) | `10–40 MB` | **`8.62 MiB`** | `< 0.5%` | `16` | **`0`** |
+| **A. Idle Host Daemon** (`0` clients) | `5-20 MB` | **`8.29 MiB`** | **`0.00%`** | `13` | **`0`** |
+| **B. Active Shell Only** (mTLS 1.3 + PTY) | `10-40 MB` | **`8.62 MiB`** | `< 0.5%` | `16` | **`0`** |
 | **C. Desktop Mode Static** (`1280x720`, `DirtyTiles`) | Minimal idle stream | **`16.81 MiB`** | **`0.00%`** | `18` | `1` |
 | **D1. Desktop Mode Motion** (`1280x720`, `DirtyTiles`) | Responsive on 2-core | **`20.37 MiB`** | **`7.40%`** | `18` | `1` |
-| **D2. Desktop Mode Stream** (`1280x720`, `OpenH264`) | Bounded H.264 stream | **`34.14 MiB`** (`HWM 34.14 MiB`) | Adaptive `5–20 FPS` | `18` | `1` |
+| **D2. Desktop Mode Stream** (`1280x720`, `OpenH264`) | Bounded H.264 stream | **`34.14 MiB`** (`HWM 34.14 MiB`) | Adaptive `5-20 FPS` | `18` | `1` |
 | **E. Post-Disconnect Cleanup** | Zero SHM / FD leak | **`30.63 MiB`** (glibc arena cache) | **`0.00%`** | **`13`** | **`0`** |
 
 Additional measured latency metrics (loopback TLS 1.3 mutual Ed25519 SPKI handshake):

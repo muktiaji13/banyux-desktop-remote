@@ -40,5 +40,5 @@ Host Owner (banyux-remote-host)                Client (banyux-remote / gtk)
 
 ## Key Storage Hierarchy
 
-1. **Primary (`libsecret` / Desktop Keyring)**: `IdentityStore::load_or_create_prefer_keyring` stores and retrieves the Ed25519 PKCS#8 PEM via `secret-tool` (`application = org.banyux.DesktopRemote`) when a desktop Secret Service keyring is unlocked.
+1. **Primary (`libsecret` / Desktop Keyring)**: `IdentityStore::load_or_create_prefer_keyring` stores and retrieves the Ed25519 PKCS#8 PEM via `secret-tool` (`application = org.banyux.DesktopRemote`) when a desktop Secret Service keyring is open.
 2. **Hardened Headless Fallback (`0600` `O_NOFOLLOW`)**: On headless Linux hosts without a Secret Service daemon, keys are written atomically with `0700` directory mode and `0600` file mode via `O_NOFOLLOW`, and refused on load if group or world permission bits (`mode & 0o077 != 0`) are set.

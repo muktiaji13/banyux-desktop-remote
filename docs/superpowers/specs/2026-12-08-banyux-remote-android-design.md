@@ -12,12 +12,12 @@
 
 ## 1. Intent & Why
 
-Users of **BANYUX OS** and **Arch Linux** need to access their home/dorm laptop from an Android smartphone while on campus, traveling, or on cellular data—without running heavy cloud relays, without draining battery or leaving unwanted background services running on their phone, and without getting locked out if they reinstall the app while away from home.
+Users of **BANYUX OS** and **Arch Linux** need to access their home/dorm laptop from an Android smartphone while on campus, traveling, or on cellular data, without running heavy cloud relays, draining battery, leaving unwanted background services running on their phone, or getting locked out if they reinstall the app while away from home.
 
 **Success criteria from the operator's perspective:**
 1. **Zero extra load on the Linux host**: Speaks native binary `BDR-Proto v1` directly to `banyux-remote-host` (`8.29 MiB` idle host RSS unchanged).
-2. **Lightweight & comfortable mobile UX**: Small APK (`~4–7 MB`), instant cold start, zero persistent background service when closed, dark **BANYUX Stitch** visual identity (`#0B1220` / `#0F172A` / `#38BDF8` / `#2563EB`), smooth one-handed virtual trackpad for Desktop Mode, and a real interactive ANSI terminal with modifier keys for Shell Mode.
-3. **Effortless LAN + Tailscale workflow (Option A)**: Zero Tailscale account credentials inside BANYUX Remote. Automatically prefers local Wi-Fi LAN when at home, detects whether an overlay tunnel (`100.64.0.0/10` / `tun*`) is active when away, and provides a 1-tap **"Open Tailscale"** shortcut when the VPN is off.
+2. **Lightweight & comfortable mobile UX**: Small APK (`~4-7 MB`), instant cold start, zero persistent background service when closed, dark **BANYUX Stitch** visual identity (`#0B1220` / `#0F172A` / `#38BDF8` / `#2563EB`), smooth one-handed virtual trackpad for Desktop Mode, and a real interactive ANSI terminal with modifier keys for Shell Mode.
+3. **Direct LAN + Tailscale workflow (Option A)**: Zero Tailscale account credentials inside BANYUX Remote. Automatically prefers local Wi-Fi LAN when at home, detects whether an overlay tunnel (`100.64.0.0/10` / `tun*`) is active when away, and provides a 1-tap **"Open Tailscale"** shortcut when the VPN is off.
 4. **One-time pairing & anti-lockout recovery**: Pairing code (`XXXX-XXXX`) is used only once. Subsequent connections authenticate silently via pinned Ed25519 mTLS 1.3. An encrypted portable **`.bdrkey` Identity & Hosts Backup** (`PBKDF2-HMAC-SHA256` + `ChaCha20-Poly1305`) lets the user restore their exact paired identity on a wiped or replacement phone while away from the laptop.
 
 ---
@@ -52,9 +52,9 @@ Users of **BANYUX OS** and **Arch Linux** need to access their home/dorm laptop 
 
 | Approach | Description | Trade-offs | Decision |
 | :--- | :--- | :--- | :--- |
-| **1. Hybrid Rust Core JNI (`remote-core` + `remote-android-ffi`) + Lightweight Native Kotlin Android Views + Hardware `MediaCodec`** | Compiles shared `crates/remote-core` + a new `crates/remote-android-ffi` (`cdylib`) to `libbanyux_remote_jni.so` via Android NDK. UI uses native Kotlin + Android Views (`SurfaceView` / `Canvas`, `MaterialComponents` XML/Kotlin views) with `-Xmx1024m` Gradle budget. | Requires one-time Android command-line SDK + NDK setup; delivers `~4–7 MB` APK, 100% bit-identical `BDR-Proto v1` & `ring` TLS 1.3 security, hardware H.264 decoding, and low-RAM compilation on Celeron N4020. | **Selected by User** |
-| **2. Pure Kotlin / JVM Protocol Rewrite (BouncyCastle + Conscrypt)** | Reimplements `BDR-Proto v1`, Ed25519 X.509, `RFC 8446` TLS 1.3 Key Exporter, and Zstd in Kotlin/Java without NDK. | Avoids NDK, but duplicates security-critical cryptography across two languages, struggles with `RFC 8446` Key Exporter on stock Android `SSLSocket`, and bloats APK (`~15–18 MB`) with Conscrypt + BouncyCastle. | Rejected |
-| **3. Cross-Platform UI Framework (Flutter / React Native)** | Wraps Rust FFI inside a Flutter or React Native shell. | Inflates APK to `25–50 MB`, adds high build-time RAM pressure on `0-swap` hardware, and adds extra input/rendering latency. | Rejected |
+| **1. Hybrid Rust Core JNI (`remote-core` + `remote-android-ffi`) + Lightweight Native Kotlin Android Views + Hardware `MediaCodec`** | Compiles shared `crates/remote-core` + a new `crates/remote-android-ffi` (`cdylib`) to `libbanyux_remote_jni.so` via Android NDK. UI uses native Kotlin + Android Views (`SurfaceView` / `Canvas`, `MaterialComponents` XML/Kotlin views) with `-Xmx1024m` Gradle budget. | Requires one-time Android command-line SDK + NDK setup; delivers `~4-7 MB` APK, 100% bit-identical `BDR-Proto v1` & `ring` TLS 1.3 security, hardware H.264 decoding, and low-RAM compilation on Celeron N4020. | **Selected by User** |
+| **2. Pure Kotlin / JVM Protocol Rewrite (BouncyCastle + Conscrypt)** | Reimplements `BDR-Proto v1`, Ed25519 X.509, `RFC 8446` TLS 1.3 Key Exporter, and Zstd in Kotlin/Java without NDK. | Avoids NDK, but duplicates security-critical cryptography across two languages, struggles with `RFC 8446` Key Exporter on stock Android `SSLSocket`, and bloats APK (`~15-18 MB`) with Conscrypt + BouncyCastle. | Rejected |
+| **3. Cross-Platform UI Framework (Flutter / React Native)** | Wraps Rust FFI inside a Flutter or React Native shell. | Inflates APK to `25-50 MB`, adds high build-time RAM pressure on `0-swap` hardware, and adds extra input/rendering latency. | Rejected |
 
 ---
 
@@ -124,7 +124,7 @@ banyux-desktop-remote/
 
 ### 5.4 Dual-Codec Desktop Mode Pipeline on Android
 
-1. **`CodecKind::DirtyTiles` (Default — Crisp Text & Ultra-Low Cellular Data)**:
+1. **`CodecKind::DirtyTiles` (Default: Crisp Text & Ultra-Low Cellular Data)**:
    - `crates/remote-android-ffi/src/dirty_tiles_android.rs` maintains the persistent `width x height` RGBA8888 canvas buffer (`<= 4096 x 4096`, enforcing the exact `2048`-tile and `64x64` Zstd decompression-bomb guards from `remote-backends`).
    - `TILE_ZSTD_LOSSLESS` (`1`): decompressed in Rust via pure-Rust `ruzstd` (`StreamingDecoder`).
    - `TILE_TURBOJPEG_444` (`2`): decoded via Android NDK `<android/bitmap.h>` / JNI callback to `BitmapFactory.decodeByteArray` (`Bitmap.Config.ARGB_8888`, reusable `inBitmap` pool to avoid GC churn!) and blitted directly into the persistent `Bitmap` rendered on `RemoteDesktopView`.
@@ -132,7 +132,7 @@ banyux-desktop-remote/
    - Incoming Annex-B H.264 NAL packets (`video_msg::FRAME`) are fed directly into Android's `MediaCodec.createDecoderByType("video/avc")` configured with `KEY_LOW_LATENCY` (on API 30+) rendering straight onto `RemoteDesktopView`'s hardware `SurfaceView`!
 3. **Touch & Virtual Trackpad Input Mapping**:
    - **Virtual Trackpad Mode**: Accumulates sub-pixel `(dx, dy)` deltas scaled by pointer sensitivity (`1.4x`), clamps virtual cursor `(cx, cy)` within `[0..remoteWidth, 0..remoteHeight]`, draws a crisp Sky-Cyan `#38BDF8` cursor arrow overlay locally for zero-lag visual feedback, and throttles `InputEvent::Move` frames to `<= 60 Hz` over `P0`.
-   - **Session Survival & Video Pause Lifecycle**: While a Shell, Desktop, or File Transfer session is actively connected, `RemoteSessionService` runs a lightweight session-scoped `ForegroundService` (`foregroundServiceType="dataSync"`, `0` wakelocks, with a 1-tap **"Disconnect"** button on the notification) so switching briefly to copy text from another app or uploading a large file does not drop the PTY/TLS socket on Android 11–14. When `DesktopFragment` enters `onStop()`, video streaming automatically sends `video_msg::STOP` (`0.00%` host CPU & `0 B/s` video bandwidth while backgrounded) and resumes `video_msg::START` on `onStart()`. The instant the user taps **Disconnect** or closes the session (`onTaskRemoved` / `Disconnect`), `RemoteSessionService` tears down the TLS session and calls `stopSelf()` immediately (`0` background services when idle/closed; `RECEIVE_BOOT_COMPLETED` is strictly absent).
+   - **Session Survival & Video Pause Lifecycle**: While a Shell, Desktop, or File Transfer session is actively connected, `RemoteSessionService` runs a lightweight session-scoped `ForegroundService` (`foregroundServiceType="dataSync"`, `0` wakelocks, with a 1-tap **"Disconnect"** button on the notification) so switching briefly to copy text from another app or uploading a large file does not drop the PTY/TLS socket on Android 11-14. When `DesktopFragment` enters `onStop()`, video streaming automatically sends `video_msg::STOP` (`0.00%` host CPU & `0 B/s` video bandwidth while backgrounded) and resumes `video_msg::START` on `onStart()`. The instant the user taps **Disconnect** or closes the session (`onTaskRemoved` / `Disconnect`), `RemoteSessionService` tears down the TLS session and calls `stopSelf()` immediately (`0` background services when idle/closed; `RECEIVE_BOOT_COMPLETED` is strictly absent).
 
 ### 5.5 Smart Tailscale / VPN Companion UX (Option A)
 
@@ -155,17 +155,17 @@ banyux-desktop-remote/
      - `VtScreen` ANSI/VT100 parser tests (colors, cursor motion, scrollback, `vim` alternate screen, resize).
      - `DirtyTiles` pure-Rust `ruzstd` + RGBA tile compositor & decompression-bomb tests.
      - Live end-to-end Rust FFI session test against real `banyux-remote-host` (`pair_begin` -> `confirm` -> `PTY shell` -> `DirtyTiles` stream -> `FD streaming upload/download` -> `revoke`).
-   - **Layer 2 (JVM Kotlin Unit Tests — `./gradlew testDebugUnitTest --no-daemon`)**:
+   - **Layer 2 (JVM Kotlin Unit Tests: `./gradlew testDebugUnitTest --no-daemon`)**:
      - Virtual trackpad gesture math (1-finger move, tap click, 2-finger right-click, 2-finger scroll, aspect-ratio coordinate normalization `0..=65535`).
      - `OverlayDetector` CGNAT `100.64.0.0/10` vs RFC1918 LAN endpoint ordering.
    - **Layer 3 (APK Packaging & Inspection)**:
-     - Builds signed debug APK (`banyux-remote-v0.1.0-debug.apk`, ready for direct `adb install`!) and release-configured APK, verifying APK size (`<= 10 MiB`), presence of `lib/arm64-v8a/libbanyux_remote_jni.so`, strict minimal permission whitelist (`INTERNET`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `POST_NOTIFICATIONS` — `0` boot/storage/location/camera/mic permissions), and `0` `.unwrap()`/`.expect()` in Rust production sources.
+     - Builds signed debug APK (`banyux-remote-v0.1.0-debug.apk`, ready for direct `adb install`!) and release-configured APK, verifying APK size (`<= 10 MiB`), presence of `lib/arm64-v8a/libbanyux_remote_jni.so`, strict minimal permission whitelist (`INTERNET`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, `POST_NOTIFICATIONS`, with `0` boot/storage/location/camera/mic permissions), and `0` `.unwrap()`/`.expect()` in Rust production sources.
 
 ---
 
 ## 7. Builder Calls (Technical Defaults Settled for Review)
 
-1. **Session-Scoped `RemoteSessionService` (`ForegroundService` `dataSync`)** *(Builder Call)*: Android 11–14 aggressively kills network sockets ~60 seconds after switching apps (e.g. copying text from another app or uploading a large file). We run a lightweight session-scoped `ForegroundService` **only while a session is actively connected** (`0` wakelocks, pauses video stream in `onStop()`, includes a 1-tap **"Disconnect"** notification button, and calls `stopSelf()` immediately upon disconnect/close so `0` background service runs when idle).
+1. **Session-Scoped `RemoteSessionService` (`ForegroundService` `dataSync`)** *(Builder Call)*: Android 11-14 aggressively kills network sockets ~60 seconds after switching apps (e.g. copying text from another app or uploading a large file). We run a lightweight session-scoped `ForegroundService` **only while a session is actively connected** (`0` wakelocks, pauses video stream in `onStop()`, includes a 1-tap **"Disconnect"** notification button, and calls `stopSelf()` immediately upon disconnect/close so `0` background service runs when idle).
 2. **Minimal Manifest Permission Whitelist** *(Builder Call)*: Restrict `AndroidManifest.xml` strictly to `INTERNET`, `ACCESS_NETWORK_STATE`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC`, and `POST_NOTIFICATIONS` (using Android Storage Access Framework `ACTION_OPEN_DOCUMENT` / `ACTION_CREATE_DOCUMENT` for file transfer so `0` storage, boot, location, camera, or microphone permissions are requested).
 3. **Shared Multi-Endpoint `KnownHostRecord` Schema** *(Builder Call)*: Extend `KnownHostRecord` in `crates/remote-core/src/config.rs` with `#[serde(default)] pub endpoints: Vec<String>` so dual `[tailscale_ip:port, lan_ip:port]` host profiles survive `.bdrkey` encrypted backup/restore across both Android and Linux without breaking existing `known_hosts.toml` files.
-4. **Native Android Views + Hardware `MediaCodec` (`-Xmx1024m --no-daemon`)** *(Builder Call)*: Use lightweight Kotlin Android Views (`Canvas` / `SurfaceView` / `MaterialComponents`) and Android's built-in hardware `MediaCodec` (`video/avc`) instead of Jetpack Compose or bundled `libopenh264.so` to keep the APK compact (`~4–7 MB`) and prevent RAM spikes on this `0-swap` host.
+4. **Native Android Views + Hardware `MediaCodec` (`-Xmx1024m --no-daemon`)** *(Builder Call)*: Use lightweight Kotlin Android Views (`Canvas` / `SurfaceView` / `MaterialComponents`) and Android's built-in hardware `MediaCodec` (`video/avc`) instead of Jetpack Compose or bundled `libopenh264.so` to keep the APK compact (`~4-7 MB`) and prevent RAM spikes on this `0-swap` host.
