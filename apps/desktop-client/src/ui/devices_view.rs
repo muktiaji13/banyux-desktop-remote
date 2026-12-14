@@ -64,6 +64,8 @@ impl DevicesView {
         ));
         pair_sub.add_css_class("bdr-muted");
         pair_sub.set_xalign(0.0);
+        pair_sub.set_wrap(true);
+        pair_sub.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
 
         let form_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let addr_entry = gtk4::Entry::new();
@@ -95,7 +97,7 @@ impl DevicesView {
         // Local Host Ticket Card
         let host_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         host_card.add_css_class("bdr-card");
-        host_card.set_size_request(300, -1);
+        host_card.set_size_request(248, -1);
 
         let host_hdr = gtk4::Label::new(Some("This Machine (Host Access)"));
         host_hdr.add_css_class("bdr-section-title");
@@ -145,6 +147,7 @@ impl DevicesView {
         let scroller = gtk4::ScrolledWindow::new();
         scroller.set_hexpand(true);
         scroller.set_vexpand(true);
+        scroller.set_propagate_natural_width(false);
         scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
 
         let list_box = gtk4::ListBox::new();
@@ -230,11 +233,14 @@ impl DevicesView {
             title.add_css_class("bdr-row-title");
             title.set_xalign(0.0);
             title.set_halign(gtk4::Align::Fill);
+            title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
             let sub = gtk4::Label::new(Some(&format!("{} · {}", item.device_id, item.endpoint)));
             sub.add_css_class("bdr-row-sub");
             sub.set_xalign(0.0);
             sub.set_halign(gtk4::Align::Fill);
+            sub.set_single_line_mode(true);
+            sub.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
 
             text_col.append(&title);
             text_col.append(&sub);

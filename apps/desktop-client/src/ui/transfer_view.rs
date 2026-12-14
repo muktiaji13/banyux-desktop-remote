@@ -21,10 +21,14 @@ pub struct TransferView {
 
 impl TransferView {
     pub fn new() -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
-        root.add_css_class("bdr-page");
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         root.set_hexpand(true);
         root.set_vexpand(true);
+
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        content.add_css_class("bdr-page");
+        content.set_hexpand(true);
+        content.set_vexpand(true);
 
         let target_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         target_card.add_css_class("bdr-card");
@@ -55,6 +59,8 @@ impl TransferView {
         ));
         up_hdr.add_css_class("bdr-section-title");
         up_hdr.set_xalign(0.0);
+        up_hdr.set_wrap(true);
+        up_hdr.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
 
         let up_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let local_upload_entry = gtk4::Entry::new();
@@ -85,6 +91,8 @@ impl TransferView {
         ));
         down_hdr.add_css_class("bdr-section-title");
         down_hdr.set_xalign(0.0);
+        down_hdr.set_wrap(true);
+        down_hdr.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
 
         let down_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let remote_download_entry = gtk4::Entry::new();
@@ -120,14 +128,26 @@ impl TransferView {
         ));
         status_label.add_css_class("bdr-muted");
         status_label.set_xalign(0.0);
+        status_label.set_wrap(true);
+        status_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
 
         status_card.append(&progress_bar);
         status_card.append(&status_label);
 
-        root.append(&target_card);
-        root.append(&upload_card);
-        root.append(&download_card);
-        root.append(&status_card);
+        content.append(&target_card);
+        content.append(&upload_card);
+        content.append(&download_card);
+        content.append(&status_card);
+
+        let scroller = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .propagate_natural_width(false)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&content)
+            .build();
+        root.append(&scroller);
 
         Self {
             root,

@@ -104,27 +104,41 @@ pub struct RemoteAppWindow {
     ticket_watcher_until: Rc<Cell<Option<Instant>>>,
 }
 
+fn clamped_remote_window_size() -> (i32, i32) {
+    gdk::Display::default()
+        .and_then(|d| d.monitors().item(0))
+        .and_downcast::<gdk::Monitor>()
+        .map(|m| {
+            let g = m.geometry();
+            (g.width().clamp(720, 1060), g.height().clamp(480, 680))
+        })
+        .unwrap_or((1060, 680))
+}
+
 impl RemoteAppWindow {
     pub fn new_standalone() -> Self {
+        let (def_w, def_h) = clamped_remote_window_size();
         let win = gtk4::Window::builder()
             .title("BANYUX Desktop Remote")
-            .default_width(1060)
-            .default_height(680)
+            .default_width(def_w)
+            .default_height(def_h)
             .build();
         Self::build_with_window(win)
     }
 
     pub fn new_for_app(app: &gtk4::Application) -> Self {
+        let (def_w, def_h) = clamped_remote_window_size();
         let win = gtk4::ApplicationWindow::builder()
             .application(app)
             .title("BANYUX Desktop Remote")
-            .default_width(1060)
-            .default_height(680)
+            .default_width(def_w)
+            .default_height(def_h)
             .build();
         Self::build_with_window(win.upcast::<gtk4::Window>())
     }
 
     fn build_with_window(window: gtk4::Window) -> Self {
+        window.set_size_request(640, 440);
         window.add_css_class("bdr-root");
 
         let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -168,18 +182,30 @@ impl RemoteAppWindow {
             nav_buttons.insert(id.to_string(), btn);
         }
 
+        let nav_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .propagate_natural_width(false)
+            .hexpand(true)
+            .child(&nav_box)
+            .build();
+
         let status_pill = gtk4::Label::new(Some("Idle · Event-Driven"));
         status_pill.add_css_class("bdr-status-pill");
+        status_pill.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        status_pill.set_max_width_chars(24);
 
         let theme_btn = gtk4::Button::with_label("Theme");
         theme_btn.add_css_class("bdr-btn-ghost");
 
         topbar.append(&brand_col);
-        topbar.append(&nav_box);
+        topbar.append(&nav_scroll);
         topbar.append(&status_pill);
         topbar.append(&theme_btn);
 
         let stack = gtk4::Stack::new();
+        stack.set_hhomogeneous(false);
+        stack.set_vhomogeneous(false);
         stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
         stack.set_transition_duration(120);
         stack.set_hexpand(true);
@@ -201,6 +227,24 @@ impl RemoteAppWindow {
         outer.append(&topbar);
         outer.append(&stack);
         window.set_child(Some(&outer));
+
+        {
+            let win_fs = window.clone();
+            let key_ctrl = gtk4::EventControllerKey::new();
+            key_ctrl.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::F11 {
+                    if win_fs.is_fullscreen() {
+                        win_fs.unfullscreen();
+                    } else {
+                        win_fs.fullscreen();
+                    }
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            window.add_controller(key_ctrl);
+        }
 
         let spki_by_endpoint = Rc::new(RefCell::new(HashMap::new()));
 

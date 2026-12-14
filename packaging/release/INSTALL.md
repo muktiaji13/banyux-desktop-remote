@@ -1,6 +1,6 @@
-# BANYUX Desktop Remote v0.1.2: Panduan Instalasi (Linux & Android)
+# BANYUX Desktop Remote v0.1.3: Panduan Instalasi (Linux & Android)
 
-Panduan ini menjelaskan aplikasi wajib (**Requirements**) dan cara memasang **BANYUX Desktop Remote** (`v0.1.2`) di laptop Linux (`x86_64`) serta HP Android (`Android 8.0+`).
+Panduan ini menjelaskan aplikasi wajib (**Requirements**) dan cara memasang **BANYUX Desktop Remote** (`v0.1.3`) di laptop Linux (`x86_64`) serta HP Android (`Android 8.0+`).
 
 ---
 
@@ -19,7 +19,7 @@ Panduan ini menjelaskan aplikasi wajib (**Requirements**) dan cara memasang **BA
      ```bash
      sudo pacman -S gtk4 vte4 libsecret libx11 libxext libxdamage libxfixes libxrandr libxtst openh264 libjpeg-turbo zstd tailscale
      ```
-4. **HP Android `8.0+` (Oreo ke atas, `arm64-v8a` / `x86_64`)** untuk memasang `banyux-remote-v0.1.2.apk`.
+4. **HP Android `8.0+` (Oreo ke atas, `arm64-v8a` / `x86_64`)** untuk memasang `banyux-remote-v0.1.3.apk`.
 
 ---
 
@@ -30,7 +30,7 @@ Panduan ini menjelaskan aplikasi wajib (**Requirements**) dan cara memasang **BA
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
 sudo apt update
-sudo apt install -y ./banyux-desktop-remote_0.1.2_amd64.deb
+sudo apt install -y ./banyux-desktop-remote_0.1.3_amd64.deb
 ```
 
 ### Opsi B: Otomatis via `install.sh` (Ubuntu, Arch Linux, Fedora, dll.)
@@ -45,7 +45,7 @@ sudo ./install.sh
 
 ```bash
 tar -xzf banyux-desktop-remote-linux-amd64.tar.gz
-cd banyux-desktop-remote-0.1.2-linux-amd64
+cd banyux-desktop-remote-0.1.3-linux-amd64
 sudo ./install.sh
 ```
 
@@ -53,7 +53,7 @@ sudo ./install.sh
 
 ## 2. Instalasi APK di HP Android
 
-1. Download **`banyux-remote-v0.1.2.apk`** dari halaman GitHub Release ke HP Android (atau install lewat kabel USB: `adb install -r banyux-remote-v0.1.2.apk`).
+1. Download **`banyux-remote-v0.1.3.apk`** dari halaman GitHub Release ke HP Android (atau install lewat kabel USB: `adb install -r banyux-remote-v0.1.3.apk`).
 2. Pasang aplikasi **Tailscale** dari Play Store / F-Droid di HP dan login ke akun yang sama dengan laptop.
 
 ---

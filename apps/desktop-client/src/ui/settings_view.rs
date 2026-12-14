@@ -17,10 +17,14 @@ pub struct SettingsView {
 
 impl SettingsView {
     pub fn new() -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
-        root.add_css_class("bdr-page");
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         root.set_hexpand(true);
         root.set_vexpand(true);
+
+        let content = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        content.add_css_class("bdr-page");
+        content.set_hexpand(true);
+        content.set_vexpand(true);
 
         let caps = probe_desktop_session();
 
@@ -48,6 +52,8 @@ impl SettingsView {
         )));
         env_summary.add_css_class("bdr-row-title");
         env_summary.set_xalign(0.0);
+        env_summary.set_wrap(true);
+        env_summary.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
 
         let env_note = gtk4::Label::new(Some(&caps.backend_note));
         env_note.add_css_class("bdr-muted");
@@ -105,6 +111,8 @@ impl SettingsView {
         ));
         lock_lbl.set_xalign(0.0);
         lock_lbl.set_hexpand(true);
+        lock_lbl.set_wrap(true);
+        lock_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         let allow_locked_switch = gtk4::Switch::new();
         allow_locked_switch.set_active(true);
         lock_row.append(&lock_lbl);
@@ -116,6 +124,8 @@ impl SettingsView {
         ));
         bind_lbl.set_xalign(0.0);
         bind_lbl.set_hexpand(true);
+        bind_lbl.set_wrap(true);
+        bind_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         let allow_all_ifaces_switch = gtk4::Switch::new();
         allow_all_ifaces_switch.set_active(false);
         bind_row.append(&bind_lbl);
@@ -136,6 +146,8 @@ impl SettingsView {
         ipc_status_label.add_css_class("bdr-muted");
         ipc_status_label.set_xalign(0.0);
         ipc_status_label.set_hexpand(true);
+        ipc_status_label.set_wrap(true);
+        ipc_status_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
 
         let query_ipc_btn = gtk4::Button::with_label("Check Local Host IPC");
         query_ipc_btn.add_css_class("bdr-btn-ghost");
@@ -143,9 +155,19 @@ impl SettingsView {
         ipc_card.append(&ipc_status_label);
         ipc_card.append(&query_ipc_btn);
 
-        root.append(&env_card);
-        root.append(&policy_card);
-        root.append(&ipc_card);
+        content.append(&env_card);
+        content.append(&policy_card);
+        content.append(&ipc_card);
+
+        let scroller = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .propagate_natural_width(false)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&content)
+            .build();
+        root.append(&scroller);
 
         Self {
             root,
